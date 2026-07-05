@@ -1,6 +1,6 @@
 import pytest
 
-from research_digest.config import Config, load_config
+from research_digest.config import Config, ConfigError, load_config
 
 
 def test_defaults_from_minimal_yaml(tmp_path):
@@ -9,6 +9,10 @@ def test_defaults_from_minimal_yaml(tmp_path):
     cfg = load_config(p)
     assert cfg.project.name == "robo"
     assert cfg.arxiv.categories == ["cs.LG"]
+    # generous lookback: arXiv announces with up to several days of lag and
+    # memory dedup makes a wide window cheap
+    assert cfg.arxiv.lookback_days == 4
+    assert cfg.arxiv.max_results == 500
     assert cfg.models.analysis == "claude-opus-4-8"
     assert cfg.models.triage == "claude-haiku-4-5"
     assert cfg.filter.max_items == 5
@@ -50,6 +54,34 @@ state_dir: .state
 def test_missing_file_raises(tmp_path):
     with pytest.raises(FileNotFoundError):
         load_config(tmp_path / "nope.yaml")
+
+
+def test_bad_yaml_raises_config_error(tmp_path):
+    p = tmp_path / "config.yaml"
+    p.write_text("project: [unclosed\n")
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(p)
+    msg = str(excinfo.value)
+    assert str(p) in msg
+    assert "\n" not in msg  # one-line human message
+
+
+def test_unknown_top_level_key_raises_config_error(tmp_path):
+    p = tmp_path / "config.yaml"
+    p.write_text("projeect:\n  name: x\n")
+    with pytest.raises(ConfigError, match="projeect"):
+        load_config(p)
+
+
+def test_unknown_nested_key_raises_config_error(tmp_path):
+    p = tmp_path / "config.yaml"
+    p.write_text("arxiv:\n  lookback_dayz: 3\n")
+    with pytest.raises(ConfigError, match="arxiv.lookback_dayz"):
+        load_config(p)
+
+
+def test_config_error_is_a_value_error():
+    assert issubclass(ConfigError, ValueError)
 
 
 def test_github_token_from_env(monkeypatch):

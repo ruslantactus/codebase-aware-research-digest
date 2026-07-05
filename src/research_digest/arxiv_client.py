@@ -9,6 +9,8 @@ from typing import Optional
 
 import feedparser
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 from .models import Paper
 
@@ -17,6 +19,20 @@ log = logging.getLogger(__name__)
 API_URL = "https://export.arxiv.org/api/query"
 PAGE_SIZE = 100
 USER_AGENT = "codebase-aware-research-digest/0.1"
+EMPTY_PAGE_RETRIES = 2  # extra attempts before trusting an empty page as end-of-results
+
+
+def _build_session() -> requests.Session:
+    """Default session with retry/backoff for arXiv's transient 429/5xx responses."""
+    session = requests.Session()
+    retry = Retry(
+        total=4,
+        backoff_factor=2,
+        status_forcelist=[429, 500, 502, 503],
+        respect_retry_after_header=True,
+    )
+    session.mount("https://", HTTPAdapter(max_retries=retry))
+    return session
 
 
 def strip_version(arxiv_id: str) -> str:
@@ -69,7 +85,9 @@ def fetch_recent_papers(
     if not categories:
         return []
     if session is None:
-        session = requests.Session()
+        session = _build_session()
+    # Memory-based dedup upstream drops already-digested papers, so a generous
+    # lookback window is safe and helps absorb arXiv's announcement lag.
     cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=lookback_days)
     query = " OR ".join(f"cat:{c}" for c in categories)
 
@@ -84,11 +102,23 @@ def fetch_recent_papers(
             "sortBy": "submittedDate",
             "sortOrder": "descending",
         }
-        resp = session.get(
-            API_URL, params=params, timeout=60, headers={"User-Agent": USER_AGENT}
-        )
-        resp.raise_for_status()
-        feed = feedparser.parse(resp.text)
+        # arXiv occasionally serves a transient empty feed mid-pagination;
+        # retry an empty page before accepting it as the end of the results.
+        for attempt in range(1 + EMPTY_PAGE_RETRIES):
+            resp = session.get(
+                API_URL, params=params, timeout=60, headers={"User-Agent": USER_AGENT}
+            )
+            resp.raise_for_status()
+            feed = feedparser.parse(resp.text)
+            if feed.entries:
+                break
+            if attempt < EMPTY_PAGE_RETRIES:
+                log.warning(
+                    "Empty arXiv page at start=%d (attempt %d/%d); retrying",
+                    start, attempt + 1, 1 + EMPTY_PAGE_RETRIES,
+                )
+                if delay:
+                    time.sleep(delay)
         if not feed.entries:
             break
         hit_cutoff = False

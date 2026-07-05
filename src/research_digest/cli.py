@@ -9,12 +9,13 @@ from pathlib import Path
 from typing import Optional
 
 import anthropic
+import requests
 
 from . import llm
-from .config import load_config
+from .config import ConfigError, load_config
 from .memory import Memory
 from .pipeline import run_pipeline
-from .profiler import get_profile, load_cached_profile
+from .profiler import get_profile, is_fresh, load_cached_profile
 from .repo_reader import read_repos
 from .templates import CONFIG_TEMPLATE
 
@@ -34,13 +35,15 @@ def cmd_init(args) -> int:
 def cmd_profile(args) -> int:
     config = load_config(args.config)
     profile = None if args.refresh else load_cached_profile(config.state_dir)
+    if profile is not None and not is_fresh(profile, config.profile.max_age_hours):
+        profile = None  # stale cache: rebuild below
     if profile is None:
         client = llm.get_client()
         profile = get_profile(
             client,
             config,
             lambda: read_repos(config.repos, config.github_token()),
-            force_refresh=True,
+            force_refresh=args.refresh,
         )
     print(profile.compact())
     print(
@@ -89,8 +92,14 @@ def cmd_schedule(args) -> int:
     config = load_config(args.config)
     exe = shutil.which("research-digest") or str(Path(sys.prefix) / "bin" / "research-digest")
     cwd = Path.cwd()
+    config_path = Path(args.config).resolve()
+    state_dir = Path(config.state_dir)
+    log_dir = state_dir if state_dir.is_absolute() else cwd / state_dir
     print("Run the digest every morning at 07:30 with cron (crontab -e):\n")
-    print(f'  30 7 * * * cd "{cwd}" && "{exe}" run >> "{cwd}/{config.state_dir}/cron.log" 2>&1\n')
+    print(
+        f'  30 7 * * * mkdir -p "{log_dir}" && cd "{cwd}" && '
+        f'"{exe}" --config "{config_path}" run >> "{log_dir}/cron.log" 2>&1\n'
+    )
     print("On macOS, a LaunchAgent survives sleep/reboots better. Save this as")
     print("~/Library/LaunchAgents/com.research-digest.daily.plist and run")
     print("`launchctl load ~/Library/LaunchAgents/com.research-digest.daily.plist`:\n")
@@ -100,17 +109,26 @@ def cmd_schedule(args) -> int:
   <plist version="1.0"><dict>
     <key>Label</key><string>com.research-digest.daily</string>
     <key>ProgramArguments</key>
-    <array><string>{exe}</string><string>run</string></array>
+    <array><string>{exe}</string><string>--config</string><string>{config_path}</string><string>run</string></array>
     <key>WorkingDirectory</key><string>{cwd}</string>
     <key>StartCalendarInterval</key>
     <dict><key>Hour</key><integer>7</integer><key>Minute</key><integer>30</integer></dict>
-    <key>StandardOutPath</key><string>{cwd}/{config.state_dir}/launchd.log</string>
-    <key>StandardErrorPath</key><string>{cwd}/{config.state_dir}/launchd.log</string>
+    <key>StandardOutPath</key><string>{log_dir}/launchd.log</string>
+    <key>StandardErrorPath</key><string>{log_dir}/launchd.log</string>
   </dict></plist>""")
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
+    # Shared --config option, accepted both before and after the subcommand.
+    # SUPPRESS keeps the subparser from clobbering a value (or the default)
+    # already parsed at the top level.
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--config",
+        default=argparse.SUPPRESS,
+        help="path to config.yaml (may also be given before the subcommand)",
+    )
     parser = argparse.ArgumentParser(
         prog="research-digest",
         description="Codebase-aware daily research digest: reads your repos, filters "
@@ -119,30 +137,34 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", default="config.yaml", help="path to config.yaml")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p = sub.add_parser("init", help="create a starter config.yaml")
+    p = sub.add_parser("init", parents=[common], help="create a starter config.yaml")
     p.set_defaults(func=cmd_init)
 
-    p = sub.add_parser("profile", help="build or show the project state profile")
+    p = sub.add_parser("profile", parents=[common],
+                       help="build or show the project state profile")
     p.add_argument("--refresh", action="store_true", help="force a rebuild from the repos")
     p.set_defaults(func=cmd_profile)
 
-    p = sub.add_parser("run", help="run the full daily pipeline")
+    p = sub.add_parser("run", parents=[common], help="run the full daily pipeline")
     p.add_argument("--dry-run", action="store_true",
                    help="fetch and count papers only; no LLM calls, no writes")
     p.add_argument("--refresh-profile", action="store_true",
                    help="rebuild the project profile before running")
     p.set_defaults(func=cmd_run)
 
-    p = sub.add_parser("rate", help="record feedback on a recommended paper (phase 3)")
+    p = sub.add_parser("rate", parents=[common],
+                       help="record feedback on a recommended paper (phase 3)")
     p.add_argument("arxiv_id")
     p.add_argument("rating", choices=["up", "down"])
     p.add_argument("--note", default="", help="why it was/wasn't useful")
     p.set_defaults(func=cmd_rate)
 
-    p = sub.add_parser("history", help="list past digests, memory size, recent feedback")
+    p = sub.add_parser("history", parents=[common],
+                       help="list past digests, memory size, recent feedback")
     p.set_defaults(func=cmd_history)
 
-    p = sub.add_parser("schedule", help="print cron/launchd instructions for the daily run")
+    p = sub.add_parser("schedule", parents=[common],
+                       help="print cron/launchd instructions for the daily run")
     p.set_defaults(func=cmd_schedule)
     return parser
 
@@ -154,6 +176,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         return args.func(args)
     except FileNotFoundError as exc:
         print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except ConfigError as exc:
+        print(f"Config error: {exc}", file=sys.stderr)
+        return 1
+    except requests.RequestException as exc:
+        print(f"Network error talking to arXiv/GitHub: {exc}", file=sys.stderr)
         return 1
     except llm.CredentialsError as exc:
         print(f"Error: {exc}", file=sys.stderr)

@@ -44,30 +44,60 @@ def triage_papers(
     papers: list[Paper],
     threshold: int,
     feedback: str = "",
-) -> list[tuple[Paper, TriageResult]]:
-    by_id = {p.arxiv_id: p for p in papers}
+) -> tuple[list[tuple[Paper, TriageResult]], set[str]]:
+    """Triage papers in chunks.
+
+    Returns (kept, scored_ids): kept are the (paper, result) pairs at or above
+    the threshold; scored_ids are the arxiv_ids that actually received a
+    verdict from the model. Papers not in scored_ids (chunk failure, or the
+    model omitted them) got no verdict and should be retried on a later run.
+    """
     kept: list[tuple[Paper, TriageResult]] = []
-    matched: set[str] = set()
-    for start in range(0, len(papers), CHUNK_SIZE):
-        chunk = papers[start : start + CHUNK_SIZE]
+    scored_ids: set[str] = set()
+    chunks = [papers[start : start + CHUNK_SIZE] for start in range(0, len(papers), CHUNK_SIZE)]
+    failed_chunks = 0
+    for chunk in chunks:
+        # Build the id map per chunk so hallucinated ids from other chunks
+        # cannot steal a verdict from a paper the model never saw here.
+        by_id = {p.arxiv_id: p for p in chunk}
         user = "The team's project state profile:\n\n" + profile.compact()
         if feedback:
             user += "\n\nTeam feedback on past recommendations:\n" + feedback
         user += "\n\nNew papers to triage:\n\n" + _papers_block(chunk)
-        batch = parse_structured(
-            client,
-            model=model,
-            system=TRIAGE_SYSTEM,
-            user=user,
-            output_type=TriageBatch,
-            max_tokens=4000,
-        )
+        try:
+            batch = parse_structured(
+                client,
+                model=model,
+                system=TRIAGE_SYSTEM,
+                user=user,
+                output_type=TriageBatch,
+                max_tokens=4000,
+            )
+        except Exception as exc:
+            failed_chunks += 1
+            log.warning(
+                "Triage chunk failed; %d paper(s) get no verdict this run: %s",
+                len(chunk), exc,
+            )
+            continue
         for result in batch.results:
             paper = by_id.get(result.arxiv_id)
-            if paper is None or result.arxiv_id in matched:
+            if paper is None or result.arxiv_id in scored_ids:
                 continue
-            matched.add(result.arxiv_id)
+            scored_ids.add(result.arxiv_id)
             if result.score >= threshold:
                 kept.append((paper, result))
+        omitted = [p.arxiv_id for p in chunk if p.arxiv_id not in scored_ids]
+        if omitted:
+            log.warning(
+                "Triage model omitted %d paper(s) (no verdict): %s",
+                len(omitted), ", ".join(omitted),
+            )
+    if chunks and failed_chunks == len(chunks):
+        # Every chunk failed — a systemic failure (bad credentials, outage,
+        # schema drift) must not masquerade as "no relevant papers today".
+        raise RuntimeError(
+            f"Triage failed for all {len(chunks)} chunk(s); aborting the run"
+        )
     log.info("Triage kept %d of %d papers (threshold %d)", len(kept), len(papers), threshold)
-    return kept
+    return kept, scored_ids

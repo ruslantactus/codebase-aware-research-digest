@@ -97,6 +97,14 @@ def save_profile(profile: ProjectProfile, state_dir: Union[str, Path]) -> None:
     path.write_text(profile.model_dump_json(indent=2))
 
 
+def is_fresh(profile: ProjectProfile, max_age_hours: float) -> bool:
+    """True when the profile was generated within the last max_age_hours."""
+    age_hours = (
+        datetime.now(timezone.utc) - profile.generated_at
+    ).total_seconds() / 3600
+    return age_hours < max_age_hours
+
+
 def load_cached_profile(state_dir: Union[str, Path]) -> Optional[ProjectProfile]:
     path = profile_path(state_dir)
     if not path.exists():
@@ -117,13 +125,12 @@ def get_profile(
 ) -> ProjectProfile:
     """Return a fresh-enough profile, rebuilding from repo signals when stale."""
     cached = load_cached_profile(config.state_dir)
-    if cached and not force_refresh:
-        age_hours = (
-            datetime.now(timezone.utc) - cached.generated_at
-        ).total_seconds() / 3600
-        if age_hours < config.profile.max_age_hours:
-            log.info("Using cached profile (%.1f h old)", age_hours)
-            return cached
+    if cached and not force_refresh and is_fresh(cached, config.profile.max_age_hours):
+        log.info(
+            "Using cached profile (generated %s UTC)",
+            f"{cached.generated_at:%Y-%m-%d %H:%M}",
+        )
+        return cached
     signals = signals_loader()
     if not signals and cached:
         log.warning("No repo signals available; keeping stale cached profile")

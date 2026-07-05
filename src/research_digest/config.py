@@ -6,21 +6,31 @@ from pathlib import Path
 from typing import Optional, Union
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+
+class ConfigError(ValueError):
+    """A config file that exists but cannot be parsed or validated."""
 
 
 class ProjectConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     name: str = "My project"
     description: str = ""
 
 
 class ArxivConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     categories: list[str] = Field(default_factory=lambda: ["cs.LG"])
-    lookback_days: int = 2
-    max_results: int = 300
+    lookback_days: int = 4
+    max_results: int = 500
 
 
 class FilterConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     triage_threshold: int = 6
     min_relevance: int = 6
     min_actionability: int = 5
@@ -28,20 +38,28 @@ class FilterConfig(BaseModel):
 
 
 class ModelsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     triage: str = "claude-haiku-4-5"
     analysis: str = "claude-opus-4-8"
 
 
 class ProfileConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     max_age_hours: int = 24
 
 
 class DeliveryConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     output_dir: str = "digests"
     slack_webhook_env: Optional[str] = None
 
 
 class Config(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     project: ProjectConfig = Field(default_factory=ProjectConfig)
     repos: list[str] = Field(default_factory=list)
     github_token_env: str = "GITHUB_TOKEN"
@@ -61,11 +79,25 @@ class Config(BaseModel):
         return None
 
 
+def _one_line(text: str) -> str:
+    return " ".join(text.split())
+
+
 def load_config(path: Union[str, Path] = "config.yaml") -> Config:
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(
             f"Config file not found: {p}. Run `research-digest init` to create one."
         )
-    data = yaml.safe_load(p.read_text()) or {}
-    return Config.model_validate(data)
+    try:
+        data = yaml.safe_load(p.read_text()) or {}
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"{p} is not valid YAML: {_one_line(str(exc))}") from exc
+    try:
+        return Config.model_validate(data)
+    except ValidationError as exc:
+        problems = "; ".join(
+            f"{'.'.join(str(part) for part in err['loc']) or '(top level)'}: {err['msg']}"
+            for err in exc.errors()
+        )
+        raise ConfigError(f"{p} is invalid: {problems}") from exc

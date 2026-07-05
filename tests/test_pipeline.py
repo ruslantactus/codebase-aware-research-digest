@@ -80,7 +80,12 @@ def test_second_run_keeps_existing_digest(tmp_path, monkeypatch, fake_client_fac
     cfg = _seed(tmp_path, monkeypatch, make_paper)
     first = fake_client_factory(
         [
-            TriageBatch(results=[TriageResult(arxiv_id="2507.00001", score=9, reason="r")]),
+            TriageBatch(
+                results=[
+                    TriageResult(arxiv_id="2507.00001", score=9, reason="r"),
+                    TriageResult(arxiv_id="2507.00002", score=2, reason="miss"),
+                ]
+            ),
             PaperAssessment(include=True, relevance=9, actionability=8, impact_vs_effort=7),
         ]
     )
@@ -113,3 +118,83 @@ def test_dry_run_makes_no_llm_calls_and_writes_nothing(tmp_path, monkeypatch, fa
     assert path is None
     assert not (tmp_path / "digests").exists()
     assert Memory.load(cfg.state_dir).seen_count == 0
+
+
+def test_paper_omitted_by_triage_stays_unseen(tmp_path, monkeypatch, fake_client_factory, make_paper):
+    # Triage returns a verdict for only one of two papers; the omitted one
+    # must NOT be marked seen so the next run retries it.
+    cfg = _seed(tmp_path, monkeypatch, make_paper)
+    client = fake_client_factory(
+        [
+            TriageBatch(results=[TriageResult(arxiv_id="2507.00001", score=9, reason="hit")]),
+            PaperAssessment(include=True, relevance=9, actionability=8, impact_vs_effort=7),
+        ]
+    )
+    pipeline.run_pipeline(cfg, client=client)
+    mem = Memory.load(cfg.state_dir)
+    assert "2507.00001" in mem.data["seen"]
+    assert "2507.00002" not in mem.data["seen"]  # no verdict -> retried next run
+
+
+def test_paper_with_failed_analysis_stays_unseen(tmp_path, monkeypatch, fake_client_factory, make_paper):
+    # Both papers get triage verdicts and both are kept, but the analysis call
+    # errors for one of them — that one must stay unseen.
+    cfg = _seed(tmp_path, monkeypatch, make_paper)
+    client = fake_client_factory(
+        [
+            TriageBatch(
+                results=[
+                    TriageResult(arxiv_id="2507.00001", score=9, reason="hit"),
+                    TriageResult(arxiv_id="2507.00002", score=8, reason="hit"),
+                ]
+            ),
+            PaperAssessment(include=True, relevance=9, actionability=8, impact_vs_effort=7),
+            RuntimeError("analysis api error"),
+        ]
+    )
+    path = pipeline.run_pipeline(cfg, client=client)
+    assert path is not None
+    mem = Memory.load(cfg.state_dir)
+    assert "2507.00001" in mem.data["seen"]
+    assert "2507.00002" not in mem.data["seen"]  # failed analysis -> retried
+
+
+def test_same_day_rerun_with_new_papers_writes_suffixed_digest(
+    tmp_path, monkeypatch, fake_client_factory, make_paper
+):
+    cfg = _seed(tmp_path, monkeypatch, make_paper)
+    first_client = fake_client_factory(
+        [
+            TriageBatch(
+                results=[
+                    TriageResult(arxiv_id="2507.00001", score=9, reason="hit"),
+                    TriageResult(arxiv_id="2507.00002", score=2, reason="miss"),
+                ]
+            ),
+            PaperAssessment(
+                include=True, relevance=9, actionability=8, impact_vs_effort=7,
+                what_it_is="w", why_it_matters="y", how_to_try="h",
+            ),
+        ]
+    )
+    first = pipeline.run_pipeline(cfg, client=first_client)
+
+    # Later the same day, a new paper appears.
+    new_papers = [make_paper("2507.00003", title="Late Arrival")]
+    monkeypatch.setattr(pipeline, "fetch_recent_papers", lambda *a, **k: new_papers)
+    second_client = fake_client_factory(
+        [
+            TriageBatch(results=[TriageResult(arxiv_id="2507.00003", score=9, reason="hit")]),
+            PaperAssessment(
+                include=True, relevance=9, actionability=8, impact_vs_effort=7,
+                what_it_is="w", why_it_matters="y", how_to_try="h",
+            ),
+        ]
+    )
+    second = pipeline.run_pipeline(cfg, client=second_client)
+
+    assert first is not None and second is not None
+    assert second != first
+    assert second.name == f"{first.stem}-2.md"
+    assert "Winner" in first.read_text()          # morning digest intact
+    assert "Late Arrival" in second.read_text()

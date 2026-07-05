@@ -1,5 +1,12 @@
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import requests
+
 import research_digest.cli as cli
 from research_digest.memory import Memory
+from research_digest.models import ProfileDraft, ProjectProfile, RepoSignals
+from research_digest.profiler import load_cached_profile, save_profile
 
 
 def test_init_creates_config_and_refuses_overwrite(tmp_path, monkeypatch, capsys):
@@ -18,6 +25,8 @@ def test_init_template_is_valid_config(tmp_path, monkeypatch):
     cfg = load_config(tmp_path / "config.yaml")
     assert cfg.models.analysis == "claude-opus-4-8"
     assert cfg.arxiv.categories  # non-empty
+    assert cfg.arxiv.lookback_days == 4
+    assert cfg.arxiv.max_results == 500
 
 
 def test_rate_records_feedback(tmp_path, monkeypatch):
@@ -68,6 +77,118 @@ def test_schedule_prints_cron_line(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "30 7 * * *" in out
     assert "launchagent" in out.lower() or "launchd" in out.lower()
+
+
+def test_config_accepted_before_and_after_subcommand(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    cfg = tmp_path / "elsewhere.yaml"
+    cfg.write_text("project:\n  name: x\n")
+    assert cli.main(["history", "--config", str(cfg)]) == 0
+    assert cli.main(["--config", str(cfg), "history"]) == 0
+    # no config.yaml in cwd: without --config both would have failed
+    assert cli.main(["history"]) == 1
+
+
+def test_schedule_embeds_config_path_and_mkdir(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    cfg = tmp_path / "custom.yaml"
+    cfg.write_text("project:\n  name: x\n")
+    assert cli.main(["schedule", "--config", str(cfg)]) == 0
+    out = capsys.readouterr().out
+    cwd = Path.cwd()
+    config_path = cfg.resolve()
+    log_dir = cwd / ".digest_state"
+    # cron line: creates the log dir and pins the config used at schedule time
+    assert f'mkdir -p "{log_dir}"' in out
+    assert f'--config "{config_path}"' in out
+    assert f'"{log_dir}/cron.log"' in out
+    # launchd plist: same config and resolved log path
+    assert f"<string>--config</string><string>{config_path}</string>" in out
+    assert f"<string>{log_dir}/launchd.log</string>" in out
+
+
+def test_schedule_absolute_state_dir_not_doubled(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    state = tmp_path / "abs_state"
+    (tmp_path / "config.yaml").write_text(f'state_dir: "{state}"\n')
+    assert cli.main(["schedule"]) == 0
+    out = capsys.readouterr().out
+    assert f'"{state}/cron.log"' in out
+    assert f"{Path.cwd()}/{state}" not in out  # no cwd-prefixed doubling
+
+
+def test_malformed_yaml_is_friendly_error(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config.yaml").write_text("project: [unclosed\n")
+    assert cli.main(["run"]) == 1
+    err = capsys.readouterr().err
+    assert "Config error" in err
+    assert "Traceback" not in err
+
+
+def test_unknown_config_key_is_friendly_error(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config.yaml").write_text("projeect:\n  name: x\n")
+    assert cli.main(["run"]) == 1
+    err = capsys.readouterr().err
+    assert "projeect" in err
+    assert "Traceback" not in err
+
+
+def test_network_error_is_friendly(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config.yaml").write_text("project:\n  name: x\n")
+
+    def fake_run_pipeline(config, *, refresh_profile, dry_run):
+        raise requests.ConnectionError("dns lookup failed")
+
+    monkeypatch.setattr(cli, "run_pipeline", fake_run_pipeline)
+    assert cli.main(["run"]) == 1
+    err = capsys.readouterr().err
+    assert "Network error talking to arXiv/GitHub" in err
+    assert "Traceback" not in err
+
+
+DRAFT = ProfileDraft(summary="fresh rebuild", keywords=["action chunking"])
+
+
+def _write_profile(state_dir, generated_at):
+    profile = ProjectProfile(
+        **ProfileDraft(summary="cached").model_dump(),
+        generated_at=generated_at,
+        sources=["x"],
+    )
+    save_profile(profile, state_dir)
+    return profile
+
+
+def test_profile_rebuilds_stale_cache(tmp_path, monkeypatch, capsys, fake_client_factory):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config.yaml").write_text("project:\n  name: x\n")
+    stale = _write_profile(
+        ".digest_state", datetime.now(timezone.utc) - timedelta(hours=48)
+    )
+    monkeypatch.setattr(cli.llm, "get_client", lambda: fake_client_factory([DRAFT]))
+    monkeypatch.setattr(
+        cli, "read_repos", lambda repos, token: [RepoSignals(name="o/r", source="s")]
+    )
+    assert cli.main(["profile"]) == 0
+    assert "fresh rebuild" in capsys.readouterr().out
+    rebuilt = load_cached_profile(".digest_state")
+    assert rebuilt.generated_at > stale.generated_at
+
+
+def test_profile_uses_fresh_cache_without_client(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config.yaml").write_text("project:\n  name: x\n")
+    _write_profile(".digest_state", datetime.now(timezone.utc))
+
+    def no_client():
+        raise AssertionError("fresh cache must not create a client")
+
+    monkeypatch.setattr(cli.llm, "get_client", no_client)
+    assert cli.main(["profile"]) == 0
+    assert "cached" in capsys.readouterr().out
 
 
 def test_missing_credentials_is_friendly_error(tmp_path, monkeypatch, capsys):

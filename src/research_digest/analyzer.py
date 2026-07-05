@@ -76,14 +76,23 @@ def analyze_papers(
     papers: list[Paper],
     filter_cfg: FilterConfig,
     feedback: str = "",
-) -> list[DigestItem]:
+) -> tuple[list[DigestItem], set[str]]:
+    """Deep-assess each paper.
+
+    Returns (items, failed_ids): items are the included papers (sorted and
+    capped); failed_ids are the arxiv_ids whose assessment call errored and
+    therefore got no verdict. Raises RuntimeError if every paper failed —
+    a systemic failure must not masquerade as an empty digest.
+    """
     items: list[DigestItem] = []
+    failed_ids: set[str] = set()
     for paper in papers:
         try:
             assessment = assess_paper(
                 client, model=model, profile=profile, paper=paper, feedback=feedback
             )
         except Exception as exc:
+            failed_ids.add(paper.arxiv_id)
             log.warning("Skipping %s after analysis error: %s", paper.arxiv_id, exc)
             continue
         if not assessment.include:
@@ -96,5 +105,9 @@ def analyze_papers(
             log.info("Below score bar: %s", paper.arxiv_id)
             continue
         items.append(DigestItem(paper=paper, assessment=assessment))
+    if papers and len(failed_ids) == len(papers):
+        raise RuntimeError(
+            f"Analysis failed for all {len(papers)} paper(s); aborting the run"
+        )
     items.sort(key=lambda i: i.assessment.total_score, reverse=True)
-    return items[: filter_cfg.max_items]
+    return items[: filter_cfg.max_items], failed_ids

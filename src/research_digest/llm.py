@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Optional, Type, TypeVar
 
 import anthropic
+import pydantic
 from pydantic import BaseModel
 
 T = TypeVar("T", bound=BaseModel)
@@ -44,14 +45,20 @@ def parse_structured(
     kwargs = {}
     if thinking is not None:
         kwargs["thinking"] = thinking
-    response = client.messages.parse(
-        model=model,
-        max_tokens=max_tokens,
-        system=system,
-        messages=[{"role": "user", "content": user}],
-        output_format=output_type,
-        **kwargs,
-    )
+    try:
+        response = client.messages.parse(
+            model=model,
+            max_tokens=max_tokens,
+            system=system,
+            messages=[{"role": "user", "content": user}],
+            output_format=output_type,
+            **kwargs,
+        )
+    except pydantic.ValidationError as exc:
+        raise RuntimeError(
+            "Model output failed schema validation (possibly truncated by "
+            f"max_tokens): {str(exc)[:200]}"
+        ) from exc
     parsed = getattr(response, "parsed_output", None)
     if parsed is None:
         raise RuntimeError(

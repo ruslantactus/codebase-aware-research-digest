@@ -93,9 +93,10 @@ def run_pipeline(
     feedback = memory.recent_feedback()
 
     triaged = []
+    scored_ids: set = set()
     if unseen:
         log.info("Stage 3 — triaging %d papers…", len(unseen))
-        triaged = triage_papers(
+        triaged, scored_ids = triage_papers(
             client,
             model=config.models.triage,
             profile=profile,
@@ -105,9 +106,10 @@ def run_pipeline(
         )
 
     items = []
+    failed_ids: set = set()
     if triaged:
         log.info("Stage 4 — deep-assessing %d candidate(s)…", len(triaged))
-        items = analyze_papers(
+        items, failed_ids = analyze_papers(
             client,
             model=config.models.analysis,
             profile=profile,
@@ -127,7 +129,15 @@ def run_pipeline(
     )
     path = deliver(render_digest(digest), digest, config)
 
-    memory.record_run(run_date, unseen, {i.paper.arxiv_id for i in items})
+    # Mark seen ONLY papers that actually got a verdict (triage scored them
+    # and, if they reached analysis, the assessment call didn't error).
+    # Anything unjudged stays unseen so it is retried on the next run.
+    judged = scored_ids - failed_ids
+    memory.record_run(
+        run_date,
+        [p for p in unseen if p.arxiv_id in judged],
+        {i.paper.arxiv_id for i in items},
+    )
     memory.save()
     log.info("Done: %d recommendation(s) → %s", len(items), path)
     return path

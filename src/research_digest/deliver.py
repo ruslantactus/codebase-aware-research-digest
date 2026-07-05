@@ -19,8 +19,15 @@ SLACK_LIMIT = 3500
 def write_digest(markdown: str, run_date: date, output_dir: Union[str, Path]) -> Path:
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
-    path = out / f"{run_date.isoformat()}.md"
-    path.write_text(markdown)
+    stem = run_date.isoformat()
+    # Never clobber an earlier digest from the same day (e.g. a rerun that
+    # found new papers): pick the first free '<date>.md', '<date>-2.md', ….
+    path = out / f"{stem}.md"
+    suffix = 2
+    while path.exists():
+        path = out / f"{stem}-{suffix}.md"
+        suffix += 1
+    path.write_text(markdown, encoding="utf-8")
     return path
 
 

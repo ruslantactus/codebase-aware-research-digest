@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import base64
 import logging
+import os
 import re
 import subprocess
 from pathlib import Path
 from typing import Optional
+from urllib.parse import quote
 
 import requests
 
@@ -81,11 +83,15 @@ def _gh_get(session, url: str, params: Optional[dict] = None):
     if resp.status_code != 200:
         log.warning("GitHub API %s returned %s", url, resp.status_code)
         return None
-    return resp.json()
+    try:
+        return resp.json()
+    except ValueError as exc:  # covers requests.JSONDecodeError
+        log.warning("GitHub API %s returned non-JSON body: %s", url, exc)
+        return None
 
 
 def _gh_file(session, owner: str, repo: str, path: str) -> Optional[str]:
-    data = _gh_get(session, f"{GITHUB_API}/repos/{owner}/{repo}/contents/{path}")
+    data = _gh_get(session, f"{GITHUB_API}/repos/{owner}/{repo}/contents/{quote(path)}")
     if not data or data.get("encoding") != "base64":
         return None
     try:
@@ -121,16 +127,20 @@ def _read_github(url: str, token: Optional[str], session=None) -> RepoSignals:
 
     commits = []
     for c in (_gh_get(session, f"{base}/commits", {"per_page": MAX_COMMITS}) or []):
-        msg = (c.get("commit", {}).get("message") or "").splitlines()[0]
+        lines = (c.get("commit", {}).get("message") or "").splitlines()
+        msg = lines[0] if lines else ""
         date = (c.get("commit", {}).get("author") or {}).get("date", "")[:10]
         commits.append(f"{c.get('sha', '')[:7]} {date} {msg}")
 
     issues = []
-    for i in (_gh_get(session, f"{base}/issues", {"state": "open", "per_page": MAX_ISSUES}) or []):
+    # /issues mixes in PRs, so over-fetch and cap after filtering them out.
+    for i in (_gh_get(session, f"{base}/issues", {"state": "open", "per_page": 100}) or []):
         if "pull_request" in i:
             continue
         body = " ".join((i.get("body") or "").split())[:200]
         issues.append(f"#{i.get('number')} {i.get('title', '')} — {body}")
+        if len(issues) >= MAX_ISSUES:
+            break
 
     tree_data = _gh_get(session, f"{base}/git/trees/{default_branch}", {"recursive": "1"}) or {}
     blobs = [
@@ -185,7 +195,7 @@ def _git_log(path: Path) -> list[str]:
         res = subprocess.run(
             ["git", "-C", str(path), "log", "-n", str(MAX_COMMITS),
              "--date=short", "--pretty=format:%h %ad %s"],
-            capture_output=True, text=True, timeout=15,
+            capture_output=True, encoding="utf-8", errors="replace", timeout=15,
         )
     except (OSError, subprocess.TimeoutExpired):
         return []
@@ -194,26 +204,45 @@ def _git_log(path: Path) -> list[str]:
     return res.stdout.splitlines()
 
 
+def _walk_tree(root: Path) -> list[str]:
+    """Collect relative file paths sorted by (depth, path), shallowest first,
+    pruning excluded dirs and skipping symlinks so nothing outside the repo
+    root is ever read and manifests at the top level always survive the cap."""
+    entries: list[tuple[int, str]] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d not in EXCLUDE_DIRS and not Path(dirpath, d).is_symlink()
+        )
+        for fname in filenames:
+            full = Path(dirpath, fname)
+            if full.is_symlink():
+                continue
+            rel = str(full.relative_to(root))
+            entries.append((rel.count(os.sep), rel))
+    entries.sort()
+    return [rel for _, rel in entries[: MAX_TREE * 3]]
+
+
 def _read_local(source: str) -> RepoSignals:
     root = Path(source).expanduser().resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"Local repo path not found: {source}")
 
-    rel_paths: list[str] = []
-    for p in sorted(root.rglob("*")):
-        if p.is_file():
-            rel = p.relative_to(root)
-            if not _excluded(str(rel)):
-                rel_paths.append(str(rel))
-        if len(rel_paths) >= MAX_TREE * 3:
-            break
+    rel_paths = _walk_tree(root)
 
     readme = ""
-    for candidate in ("README.md", "README.rst", "README.txt", "README"):
-        f = root / candidate
-        if f.is_file():
-            readme = f.read_text(errors="replace")[:MAX_README]
+    candidates = [
+        f for f in sorted(root.iterdir())
+        if f.is_file() and not f.is_symlink() and f.name.lower().startswith("readme")
+    ]
+    candidates.sort(key=lambda f: (f.suffix.lower() != ".md", f.name.lower()))
+    for candidate in candidates:
+        try:
+            readme = candidate.read_text(errors="replace")[:MAX_README]
             break
+        except OSError as exc:
+            log.warning("Could not read %s: %s", candidate, exc)
 
     ext_counts: dict[str, int] = {}
     for rel in rel_paths:

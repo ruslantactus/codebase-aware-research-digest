@@ -7,3 +7,4 @@ __pycache__/
 .digest_state/
 digests/
 config.yaml
+build/

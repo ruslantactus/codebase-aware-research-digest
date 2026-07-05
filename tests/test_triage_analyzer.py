@@ -1,5 +1,7 @@
 from datetime import datetime, timezone
 
+import pytest
+
 from research_digest.analyzer import analyze_papers
 from research_digest.config import FilterConfig
 from research_digest.models import (
@@ -41,11 +43,13 @@ def test_triage_keeps_only_above_threshold(fake_client_factory, make_paper):
         TriageResult(arxiv_id="9999.99999", score=10, reason="hallucinated id"),
     ])
     client = fake_client_factory([batch])
-    kept = triage_papers(
+    kept, scored = triage_papers(
         client, model="claude-haiku-4-5", profile=PROFILE, papers=papers, threshold=6
     )
     assert [p.arxiv_id for p, _ in kept] == ["2507.00001", "2507.00003"]
     assert kept[0][1].score == 9
+    # every real paper got a verdict; the hallucinated id is not counted
+    assert scored == {"2507.00001", "2507.00002", "2507.00003"}
     # prompt contains profile and paper ids
     user = client.messages.calls[0]["messages"][0]["content"]
     assert "chunk stability" in user
@@ -56,8 +60,60 @@ def test_triage_chunks_large_batches(fake_client_factory, make_paper):
     papers = [make_paper(f"2507.{i:05d}") for i in range(CHUNK_SIZE + 5)]
     batches = [TriageBatch(results=[]), TriageBatch(results=[])]
     client = fake_client_factory(batches)
-    triage_papers(client, model="m", profile=PROFILE, papers=papers, threshold=6)
+    kept, scored = triage_papers(
+        client, model="m", profile=PROFILE, papers=papers, threshold=6
+    )
     assert len(client.messages.calls) == 2
+    assert kept == []
+    assert scored == set()  # the model omitted every paper
+
+
+def test_triage_cross_chunk_hallucination_cannot_steal_score(
+    fake_client_factory, make_paper
+):
+    # Paper in chunk 2; chunk 1's response hallucinates its id with a top
+    # score. The per-chunk id map must ignore it — it only counts if chunk 2
+    # scores it itself.
+    papers = [make_paper(f"2507.{i:05d}") for i in range(CHUNK_SIZE + 1)]
+    stolen_id = papers[-1].arxiv_id  # lives in chunk 2
+    batches = [
+        TriageBatch(results=[TriageResult(arxiv_id=stolen_id, score=10, reason="fake")]),
+        TriageBatch(results=[TriageResult(arxiv_id=stolen_id, score=2, reason="real")]),
+    ]
+    client = fake_client_factory(batches)
+    kept, scored = triage_papers(
+        client, model="m", profile=PROFILE, papers=papers, threshold=6
+    )
+    assert kept == []  # the real verdict (2) is below threshold
+    assert scored == {stolen_id}
+
+
+def test_triage_one_chunk_fails_other_survives(fake_client_factory, make_paper):
+    papers = [make_paper(f"2507.{i:05d}") for i in range(CHUNK_SIZE + 2)]
+    survivor = papers[-1].arxiv_id  # chunk 2
+    other = papers[-2].arxiv_id     # chunk 2
+    outputs = [
+        RuntimeError("api down"),  # chunk 1 fails entirely
+        TriageBatch(results=[
+            TriageResult(arxiv_id=survivor, score=9, reason="hit"),
+            TriageResult(arxiv_id=other, score=1, reason="miss"),
+        ]),
+    ]
+    client = fake_client_factory(outputs)
+    kept, scored = triage_papers(
+        client, model="m", profile=PROFILE, papers=papers, threshold=6
+    )
+    assert [p.arxiv_id for p, _ in kept] == [survivor]
+    assert scored == {survivor, other}
+    # chunk-1 papers got no verdict at all
+    assert all(p.arxiv_id not in scored for p in papers[:CHUNK_SIZE])
+
+
+def test_triage_raises_when_every_chunk_fails(fake_client_factory, make_paper):
+    papers = [make_paper(f"2507.{i:05d}") for i in range(CHUNK_SIZE + 2)]
+    client = fake_client_factory([RuntimeError("down"), RuntimeError("down")])
+    with pytest.raises(RuntimeError):
+        triage_papers(client, model="m", profile=PROFILE, papers=papers, threshold=6)
 
 
 def test_analyze_filters_sorts_and_caps(fake_client_factory, make_paper):
@@ -70,24 +126,40 @@ def test_analyze_filters_sorts_and_caps(fake_client_factory, make_paper):
     ]
     client = fake_client_factory(outputs)
     cfg = FilterConfig(min_relevance=6, min_actionability=5, max_items=5)
-    items = analyze_papers(
+    items, failed = analyze_papers(
         client, model="claude-opus-4-8", profile=PROFILE, papers=papers, filter_cfg=cfg
     )
     assert [i.paper.title for i in items] == ["P3", "P1"]  # sorted by total score
+    assert failed == set()  # excluded/below-bar papers still got verdicts
 
 
 def test_analyze_caps_max_items(fake_client_factory, make_paper):
     papers = [make_paper(f"2507.0000{i}") for i in range(1, 4)]
     client = fake_client_factory([_assessment(), _assessment(), _assessment()])
     cfg = FilterConfig(max_items=2)
-    items = analyze_papers(client, model="m", profile=PROFILE, papers=papers, filter_cfg=cfg)
+    items, failed = analyze_papers(
+        client, model="m", profile=PROFILE, papers=papers, filter_cfg=cfg
+    )
     assert len(items) == 2
+    assert failed == set()
 
 
-def test_analyze_skips_failed_calls(fake_client_factory, make_paper):
+def test_analyze_skips_failed_calls_and_reports_them(fake_client_factory, make_paper):
     papers = [make_paper("2507.00001"), make_paper("2507.00002")]
     client = fake_client_factory([RuntimeError("api down"), _assessment()])
     cfg = FilterConfig()
-    items = analyze_papers(client, model="m", profile=PROFILE, papers=papers, filter_cfg=cfg)
+    items, failed = analyze_papers(
+        client, model="m", profile=PROFILE, papers=papers, filter_cfg=cfg
+    )
     assert len(items) == 1
     assert items[0].paper.arxiv_id == "2507.00002"
+    assert failed == {"2507.00001"}
+
+
+def test_analyze_raises_when_every_paper_fails(fake_client_factory, make_paper):
+    papers = [make_paper("2507.00001"), make_paper("2507.00002")]
+    client = fake_client_factory([RuntimeError("down"), RuntimeError("down")])
+    with pytest.raises(RuntimeError):
+        analyze_papers(
+            client, model="m", profile=PROFILE, papers=papers, filter_cfg=FilterConfig()
+        )

@@ -47,6 +47,24 @@ def test_parse_structured_raises_on_none(fake_client_factory):
         )
 
 
+def test_parse_structured_wraps_validation_error(fake_client_factory):
+    # The SDK raises pydantic.ValidationError when max_tokens truncates the
+    # structured output; parse_structured must surface a friendly RuntimeError.
+    import pydantic
+
+    try:
+        ProfileDraft.model_validate({})  # missing required 'summary'
+    except pydantic.ValidationError as exc:
+        validation_error = exc
+    client = fake_client_factory([validation_error])
+    with pytest.raises(RuntimeError) as excinfo:
+        parse_structured(
+            client, model="m", system="s", user="u", output_type=ProfileDraft
+        )
+    assert "schema validation" in str(excinfo.value)
+    assert "max_tokens" in str(excinfo.value)
+
+
 def test_build_profile(fake_client_factory):
     client = fake_client_factory([DRAFT])
     cfg = Config.model_validate({"project": {"name": "robo", "description": "arm"}})

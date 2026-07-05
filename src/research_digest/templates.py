@@ -23,8 +23,12 @@ github_token_env: GITHUB_TOKEN
 arxiv:
   # Categories to watch: https://arxiv.org/category_taxonomy
   categories: [cs.RO, cs.LG]
-  lookback_days: 2      # window of "new" papers per run
-  max_results: 300      # hard cap per run
+  # arXiv announces papers with up to several days of lag (weekends and
+  # holidays especially), so look back further than a day or two. Memory
+  # dedup keeps already-seen papers out of digests, so a generous window
+  # is cheap — 4-7 days is recommended.
+  lookback_days: 4
+  max_results: 500      # hard cap per run
 
 filter:
   triage_threshold: 6   # 0-10; papers below this never reach deep review

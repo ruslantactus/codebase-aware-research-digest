@@ -72,10 +72,74 @@ def test_render_empty_digest():
     assert "100" in md  # scanned count still reported
 
 
+def test_memory_load_tolerates_non_dict_json(tmp_path):
+    (tmp_path / "memory.json").write_text("[1, 2, 3]", encoding="utf-8")
+    mem = Memory.load(tmp_path)
+    assert mem.seen_count == 0
+    assert mem.recent_feedback() == ""
+    (tmp_path / "memory.json").write_text("null", encoding="utf-8")
+    assert Memory.load(tmp_path).seen_count == 0
+
+
+def test_memory_save_is_atomic_and_leaves_no_temp_files(tmp_path, make_paper):
+    mem = Memory.load(tmp_path)
+    mem.record_run(date(2026, 7, 5), [make_paper("2507.00001")], set())
+    mem.save()
+    files = sorted(p.name for p in tmp_path.iterdir())
+    assert files == ["memory.json"]
+    assert Memory.load(tmp_path).seen_count == 1
+
+
+def test_memory_merge_on_save_keeps_concurrent_writes(tmp_path, make_paper):
+    # A `run` loads memory, then a concurrent `rate` (and another run's seen
+    # entry) writes to the file before the first process saves. The save must
+    # merge instead of clobbering.
+    run_mem = Memory.load(tmp_path)
+    run_mem.record_run(date(2026, 7, 5), [make_paper("2507.00001", title="Run Paper")], set())
+    run_mem.add_rating("2507.00009", "up", note="from the run process")
+
+    concurrent = Memory.load(tmp_path)  # loads the same (empty) file
+    concurrent.record_run(date(2026, 7, 5), [make_paper("2507.00002", title="Other")], set())
+    concurrent.add_rating("2507.00002", "down", note="concurrent rate")
+    concurrent.save()  # lands on disk first
+
+    run_mem.save()  # must not wipe the concurrent seen entry or rating
+
+    final = Memory.load(tmp_path)
+    assert set(final.data["seen"]) == {"2507.00001", "2507.00002"}
+    ratings = [(r["arxiv_id"], r["rating"]) for r in final.data["ratings"]]
+    assert ("2507.00002", "down") in ratings
+    assert ("2507.00009", "up") in ratings
+    assert len(ratings) == 2  # no duplicates from re-appending loaded ratings
+
+
+def test_add_rating_normalizes_version_suffix(tmp_path, make_paper):
+    mem = Memory.load(tmp_path)
+    mem.record_run(date(2026, 7, 5), [make_paper("2507.00001", title="Great Paper")], set())
+    mem.add_rating("2507.00001v2", "up")
+    mem.save()
+    ratings = Memory.load(tmp_path).data["ratings"]
+    assert ratings[0]["arxiv_id"] == "2507.00001"
+    assert ratings[0]["title"] == "Great Paper"  # base-id lookup found the title
+
+
 def test_write_digest(tmp_path):
     path = write_digest("# hello", date(2026, 7, 5), tmp_path / "out")
     assert path.name == "2026-07-05.md"
-    assert path.read_text() == "# hello"
+    assert path.read_text(encoding="utf-8") == "# hello"
+
+
+def test_write_digest_never_clobbers_same_day(tmp_path):
+    d = date(2026, 7, 5)
+    first = write_digest("# morning", d, tmp_path / "out")
+    second = write_digest("# midday rerun", d, tmp_path / "out")
+    third = write_digest("# evening rerun", d, tmp_path / "out")
+    assert first.name == "2026-07-05.md"
+    assert second.name == "2026-07-05-2.md"
+    assert third.name == "2026-07-05-3.md"
+    assert first.read_text(encoding="utf-8") == "# morning"
+    assert second.read_text(encoding="utf-8") == "# midday rerun"
+    assert third.read_text(encoding="utf-8") == "# evening rerun"
 
 
 def test_deliver_writes_file_without_slack(tmp_path, monkeypatch):

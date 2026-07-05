@@ -73,6 +73,10 @@ description, repositories, arXiv categories, and filter aggressiveness.
 | `research-digest history` | List past digests, memory size, recent feedback. |
 | `research-digest schedule` | Print cron / macOS launchd instructions for the daily run. |
 
+Every command accepts `--config path/to/config.yaml` (before or after the
+subcommand); the default is `./config.yaml`. Unknown keys in the config file
+are rejected with an error naming the key, so typos fail fast.
+
 ## Repo access & trust
 
 - **Read-only.** The tool reads repos to understand them; it never writes.

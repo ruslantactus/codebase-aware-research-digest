@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import tempfile
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Union
 
+from .arxiv_client import strip_version
 from .models import Paper
 
 log = logging.getLogger(__name__)
@@ -20,23 +23,70 @@ class Memory:
         self.data = data
         self.data.setdefault("seen", {})
         self.data.setdefault("ratings", [])
+        # Ratings present at load time — used by save() to merge only the
+        # ratings *this* process appended on top of whatever is on disk.
+        self._loaded_ratings_count = len(self.data["ratings"])
 
     # -- persistence ---------------------------------------------------
+
+    @staticmethod
+    def _read_file(path: Path) -> dict:
+        """Read memory.json, tolerating a missing, corrupt, or non-dict file."""
+        if not path.exists():
+            return {}
+        try:
+            parsed = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            log.warning("Ignoring corrupt memory file %s: %s", path, exc)
+            return {}
+        if not isinstance(parsed, dict):
+            log.warning(
+                "Ignoring non-dict memory file %s (got %s)",
+                path, type(parsed).__name__,
+            )
+            return {}
+        return parsed
 
     @classmethod
     def load(cls, state_dir: Union[str, Path]) -> "Memory":
         path = Path(state_dir) / MEMORY_FILENAME
-        data: dict = {}
-        if path.exists():
-            try:
-                data = json.loads(path.read_text())
-            except json.JSONDecodeError as exc:
-                log.warning("Ignoring corrupt memory file %s: %s", path, exc)
-        return cls(path, data)
+        return cls(path, cls._read_file(path))
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self.data, indent=2))
+        # Merge-on-save: re-read the current file so a concurrent writer
+        # (e.g. a `rate` while a `run` is in flight) isn't silently lost.
+        # A small race remains — two processes that both re-read before
+        # either replaces the file can still drop one side's update — but
+        # the window shrinks from the whole process lifetime to the few
+        # milliseconds between the re-read and the os.replace below.
+        disk = self._read_file(self.path)
+        disk_seen = disk.get("seen")
+        if not isinstance(disk_seen, dict):
+            disk_seen = {}
+        disk_ratings = disk.get("ratings")
+        if not isinstance(disk_ratings, list):
+            disk_ratings = []
+        merged = dict(self.data)
+        merged["seen"] = {**disk_seen, **self.data["seen"]}
+        merged["ratings"] = disk_ratings + self.data["ratings"][self._loaded_ratings_count:]
+        self.data = merged
+        self._loaded_ratings_count = len(merged["ratings"])
+        # Atomic write: temp file in the same directory, then os.replace(),
+        # so an interrupt can never leave a truncated memory.json behind.
+        fd, tmp_path = tempfile.mkstemp(
+            dir=self.path.parent, prefix=self.path.name + ".", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(merged, indent=2))
+            os.replace(tmp_path, self.path)
+        except BaseException:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
 
     # -- seen papers ---------------------------------------------------
 
@@ -60,6 +110,7 @@ class Memory:
     # -- feedback (phase 3) ---------------------------------------------
 
     def add_rating(self, arxiv_id: str, rating: str, note: str = "") -> None:
+        arxiv_id = strip_version(arxiv_id)  # '2507.00001v2' -> '2507.00001'
         title = self.data["seen"].get(arxiv_id, {}).get("title", "")
         self.data["ratings"].append(
             {
