@@ -1,0 +1,67 @@
+import pytest
+
+from research_digest.config import Config, load_config
+
+
+def test_defaults_from_minimal_yaml(tmp_path):
+    p = tmp_path / "config.yaml"
+    p.write_text("project:\n  name: robo\n")
+    cfg = load_config(p)
+    assert cfg.project.name == "robo"
+    assert cfg.arxiv.categories == ["cs.LG"]
+    assert cfg.models.analysis == "claude-opus-4-8"
+    assert cfg.models.triage == "claude-haiku-4-5"
+    assert cfg.filter.max_items == 5
+
+
+def test_full_yaml(tmp_path):
+    p = tmp_path / "config.yaml"
+    p.write_text(
+        """
+project:
+  name: robo-arm
+  description: ACT imitation learning
+repos:
+  - https://github.com/x/y
+  - /Users/me/code/thing
+arxiv:
+  categories: [cs.RO, cs.LG]
+  lookback_days: 3
+  max_results: 200
+filter:
+  triage_threshold: 7
+  min_relevance: 7
+  min_actionability: 6
+  max_items: 3
+delivery:
+  output_dir: out
+  slack_webhook_env: SLACK_HOOK
+state_dir: .state
+"""
+    )
+    cfg = load_config(p)
+    assert cfg.repos == ["https://github.com/x/y", "/Users/me/code/thing"]
+    assert cfg.arxiv.lookback_days == 3
+    assert cfg.filter.triage_threshold == 7
+    assert cfg.delivery.slack_webhook_env == "SLACK_HOOK"
+    assert cfg.state_dir == ".state"
+
+
+def test_missing_file_raises(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        load_config(tmp_path / "nope.yaml")
+
+
+def test_github_token_from_env(monkeypatch):
+    cfg = Config()
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    assert cfg.github_token() is None
+    monkeypatch.setenv("GITHUB_TOKEN", "tok123")
+    assert cfg.github_token() == "tok123"
+
+
+def test_slack_webhook_from_env(monkeypatch):
+    cfg = Config.model_validate({"delivery": {"slack_webhook_env": "HOOK"}})
+    monkeypatch.setenv("HOOK", "https://hooks.slack.com/xyz")
+    assert cfg.slack_webhook() == "https://hooks.slack.com/xyz"
+    assert Config().slack_webhook() is None

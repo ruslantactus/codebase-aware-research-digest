@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "research-digest"
+version = "0.1.0"
+description = "Codebase-aware daily research digest: reads your repos, filters new arXiv papers by fit to your current problems, and delivers code-aware recommendations."
+requires-python = ">=3.10"
+dependencies = [
+  "anthropic>=0.66",
+  "pydantic>=2.5",
+  "requests>=2.31",
+  "feedparser>=6.0",
+  "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+research-digest = "research_digest.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

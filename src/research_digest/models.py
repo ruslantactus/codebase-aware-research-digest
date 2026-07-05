@@ -1,0 +1,115 @@
+"""Core data models shared across the pipeline."""
+from __future__ import annotations
+
+from datetime import date, datetime
+from typing import Optional
+
+from pydantic import BaseModel, Field
+
+
+class Paper(BaseModel):
+    """One arXiv paper (Stage 1 output)."""
+
+    arxiv_id: str  # versionless, e.g. "2501.01234"
+    title: str
+    abstract: str
+    authors: list[str] = Field(default_factory=list)
+    categories: list[str] = Field(default_factory=list)
+    primary_category: str = ""
+    published: datetime
+    updated: Optional[datetime] = None
+    abs_url: str = ""
+    pdf_url: str = ""
+    comment: Optional[str] = None  # often mentions released code
+
+
+class RepoSignals(BaseModel):
+    """Raw signals extracted from one repository (Stage 2 input)."""
+
+    name: str
+    source: str  # URL or local path
+    description: Optional[str] = None
+    readme: str = ""
+    languages: list[str] = Field(default_factory=list)
+    recent_commits: list[str] = Field(default_factory=list)
+    open_issues: list[str] = Field(default_factory=list)
+    todos: list[str] = Field(default_factory=list)
+    manifests: dict[str, str] = Field(default_factory=dict)
+    interesting_files: dict[str, str] = Field(default_factory=dict)
+    tree: list[str] = Field(default_factory=list)
+
+
+class ProfileDraft(BaseModel):
+    """The LLM-generated portion of the project profile."""
+
+    summary: str
+    current_focus: list[str] = Field(default_factory=list)
+    pain_points: list[str] = Field(default_factory=list)
+    stack: list[str] = Field(default_factory=list)
+    keywords: list[str] = Field(default_factory=list)
+    cross_domain_hints: list[str] = Field(default_factory=list)
+
+
+class ProjectProfile(ProfileDraft):
+    """Project state profile (Stage 2 output), cached between runs."""
+
+    generated_at: datetime
+    sources: list[str] = Field(default_factory=list)
+
+    def compact(self) -> str:
+        """Plain-text form injected into triage/analysis prompts."""
+        lines = [f"Summary: {self.summary}", "", "Current focus:"]
+        lines += [f"- {f}" for f in self.current_focus]
+        lines.append("")
+        lines.append("Pain points:")
+        lines += [f"- {p}" for p in self.pain_points]
+        lines.append("")
+        lines.append(f"Stack: {', '.join(self.stack)}")
+        lines.append(f"Keywords: {', '.join(self.keywords)}")
+        lines.append(
+            f"Adjacent research areas worth watching: {', '.join(self.cross_domain_hints)}"
+        )
+        return "\n".join(lines)
+
+
+class TriageResult(BaseModel):
+    arxiv_id: str
+    score: int = Field(ge=0, le=10)
+    reason: str = ""
+
+
+class TriageBatch(BaseModel):
+    results: list[TriageResult] = Field(default_factory=list)
+
+
+class PaperAssessment(BaseModel):
+    """Deep per-paper verdict + annotation (Stages 3-4)."""
+
+    include: bool
+    relevance: int = Field(ge=0, le=10)
+    actionability: int = Field(ge=0, le=10)
+    impact_vs_effort: int = Field(ge=0, le=10)
+    what_it_is: str = ""
+    why_it_matters: str = ""
+    how_to_try: str = ""
+    evidence: list[str] = Field(default_factory=list)
+    code_url: Optional[str] = None
+
+    @property
+    def total_score(self) -> int:
+        return self.relevance + self.actionability + self.impact_vs_effort
+
+
+class DigestItem(BaseModel):
+    paper: Paper
+    assessment: PaperAssessment
+
+
+class Digest(BaseModel):
+    run_date: date
+    project_name: str
+    profile_summary: str
+    categories: list[str] = Field(default_factory=list)
+    papers_scanned: int = 0
+    papers_triaged: int = 0
+    items: list[DigestItem] = Field(default_factory=list)
