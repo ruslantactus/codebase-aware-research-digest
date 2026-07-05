@@ -1,0 +1,48 @@
+"""Text templates (config starter)."""
+
+CONFIG_TEMPLATE = """\
+# Codebase-Aware Research Digest — configuration
+# Edit this file, then run: research-digest run
+
+project:
+  name: My project
+  # Seed description: one short paragraph on what you're building and this
+  # sprint's priorities. The profile built from your repos refines this.
+  description: >
+    Describe what your team is building and its current priorities here.
+
+# Repositories to model (Stage 2). GitHub URLs and/or local paths.
+# For private repos, export a token in the env var named below
+# (a fine-grained PAT with read-only Contents + Issues is enough).
+repos: []
+#  - https://github.com/your-org/your-repo
+#  - ~/code/your-local-repo
+
+github_token_env: GITHUB_TOKEN
+
+arxiv:
+  # Categories to watch: https://arxiv.org/category_taxonomy
+  categories: [cs.RO, cs.LG]
+  lookback_days: 2      # window of "new" papers per run
+  max_results: 300      # hard cap per run
+
+filter:
+  triage_threshold: 6   # 0-10; papers below this never reach deep review
+  min_relevance: 6      # deep-review score bars (0-10)
+  min_actionability: 5
+  max_items: 5          # max recommendations per digest
+
+models:
+  triage: claude-haiku-4-5     # cheap pre-rank over all new papers
+  analysis: claude-opus-4-8    # profile building + deep assessment
+
+profile:
+  max_age_hours: 24     # rebuild the project profile when older than this
+
+delivery:
+  output_dir: digests
+  # Optional: name of an env var holding a Slack incoming-webhook URL.
+  slack_webhook_env: null
+
+state_dir: .digest_state
+"""

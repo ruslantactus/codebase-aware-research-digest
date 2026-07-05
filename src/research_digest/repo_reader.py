@@ -1,0 +1,281 @@
+"""Stage 2 input — extract signals from GitHub repos or local paths."""
+from __future__ import annotations
+
+import base64
+import logging
+import re
+import subprocess
+from pathlib import Path
+from typing import Optional
+
+import requests
+
+from .models import RepoSignals
+
+log = logging.getLogger(__name__)
+
+GITHUB_API = "https://api.github.com"
+
+EXCLUDE_DIRS = {
+    ".git", "node_modules", ".venv", "venv", "env", "__pycache__", "dist",
+    "build", ".mypy_cache", ".pytest_cache", ".idea", ".vscode", "assets",
+    "checkpoints", "wandb", "outputs", "logs", ".eggs",
+}
+MANIFEST_NAMES = {
+    "requirements.txt", "pyproject.toml", "setup.py", "environment.yml",
+    "package.json", "Cargo.toml", "go.mod", "Pipfile", "conda.yaml",
+    "setup.cfg", "poetry.lock",
+}
+INTERESTING_NAME = re.compile(
+    r"(train|config|model|policy|pipeline|agent|eval|infer|main)", re.IGNORECASE
+)
+SOURCE_EXTS = {".py", ".yaml", ".yml", ".toml", ".json", ".rs", ".go", ".ts", ".js", ".cpp", ".c"}
+TODO_RE = re.compile(r"\b(TODO|FIXME|HACK|XXX)\b[:\s]")
+EXT_LANGUAGE = {
+    ".py": "Python", ".ts": "TypeScript", ".tsx": "TypeScript", ".js": "JavaScript",
+    ".rs": "Rust", ".go": "Go", ".cpp": "C++", ".cc": "C++", ".c": "C",
+    ".java": "Java", ".rb": "Ruby", ".jl": "Julia", ".sh": "Shell", ".swift": "Swift",
+}
+
+MAX_TREE = 400
+MAX_INTERESTING = 10
+MAX_FILE_BYTES = 40_000
+MAX_README = 20_000
+MAX_TODOS = 40
+MAX_COMMITS = 30
+MAX_ISSUES = 30
+
+
+def parse_github_url(url: str) -> tuple[str, str]:
+    m = re.search(r"github\.com[/:]([^/]+)/([^/#?]+)", url)
+    if not m:
+        raise ValueError(f"Not a GitHub repo URL: {url}")
+    owner, repo = m.group(1), m.group(2)
+    repo = re.sub(r"\.git$", "", repo).rstrip("/")
+    return owner, repo
+
+
+def _excluded(path: str) -> bool:
+    return any(part in EXCLUDE_DIRS for part in Path(path).parts)
+
+
+def _scan_todos(contents: dict[str, str]) -> list[str]:
+    todos: list[str] = []
+    for fname, text in contents.items():
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if TODO_RE.search(line):
+                todos.append(f"{fname}:{lineno}: {line.strip()[:160]}")
+                if len(todos) >= MAX_TODOS:
+                    return todos
+    return todos
+
+
+# ---------------------------------------------------------------- GitHub ----
+
+def _gh_get(session, url: str, params: Optional[dict] = None):
+    try:
+        resp = session.get(url, params=params, timeout=30)
+    except requests.RequestException as exc:
+        log.warning("GitHub request failed (%s): %s", url, exc)
+        return None
+    if resp.status_code != 200:
+        log.warning("GitHub API %s returned %s", url, resp.status_code)
+        return None
+    return resp.json()
+
+
+def _gh_file(session, owner: str, repo: str, path: str) -> Optional[str]:
+    data = _gh_get(session, f"{GITHUB_API}/repos/{owner}/{repo}/contents/{path}")
+    if not data or data.get("encoding") != "base64":
+        return None
+    try:
+        return base64.b64decode(data.get("content", "")).decode("utf-8", errors="replace")
+    except Exception:
+        return None
+
+
+def _read_github(url: str, token: Optional[str], session=None) -> RepoSignals:
+    owner, repo = parse_github_url(url)
+    if session is None:
+        session = requests.Session()
+        session.headers.update({
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "codebase-aware-research-digest/0.1",
+        })
+        if token:
+            session.headers["Authorization"] = f"Bearer {token}"
+
+    base = f"{GITHUB_API}/repos/{owner}/{repo}"
+    meta = _gh_get(session, base) or {}
+    default_branch = meta.get("default_branch", "main")
+
+    readme = ""
+    readme_data = _gh_get(session, f"{base}/readme")
+    if readme_data and readme_data.get("encoding") == "base64":
+        readme = base64.b64decode(readme_data.get("content", "")).decode(
+            "utf-8", errors="replace"
+        )[:MAX_README]
+
+    languages = list((_gh_get(session, f"{base}/languages") or {}).keys())
+
+    commits = []
+    for c in (_gh_get(session, f"{base}/commits", {"per_page": MAX_COMMITS}) or []):
+        msg = (c.get("commit", {}).get("message") or "").splitlines()[0]
+        date = (c.get("commit", {}).get("author") or {}).get("date", "")[:10]
+        commits.append(f"{c.get('sha', '')[:7]} {date} {msg}")
+
+    issues = []
+    for i in (_gh_get(session, f"{base}/issues", {"state": "open", "per_page": MAX_ISSUES}) or []):
+        if "pull_request" in i:
+            continue
+        body = " ".join((i.get("body") or "").split())[:200]
+        issues.append(f"#{i.get('number')} {i.get('title', '')} — {body}")
+
+    tree_data = _gh_get(session, f"{base}/git/trees/{default_branch}", {"recursive": "1"}) or {}
+    blobs = [
+        t for t in tree_data.get("tree", [])
+        if t.get("type") == "blob" and not _excluded(t.get("path", ""))
+    ]
+    tree = [b["path"] for b in blobs][:MAX_TREE]
+
+    manifests: dict[str, str] = {}
+    for b in blobs:
+        p = Path(b["path"])
+        if p.name in MANIFEST_NAMES and len(p.parts) <= 2:
+            content = _gh_file(session, owner, repo, b["path"])
+            if content:
+                manifests[b["path"]] = content[:MAX_FILE_BYTES]
+
+    interesting: dict[str, str] = {}
+    for b in blobs:
+        if len(interesting) >= MAX_INTERESTING:
+            break
+        p = Path(b["path"])
+        if p.name in MANIFEST_NAMES or b["path"] in manifests:
+            continue
+        if p.suffix in SOURCE_EXTS and INTERESTING_NAME.search(p.stem) and (
+            b.get("size") or 0
+        ) <= MAX_FILE_BYTES:
+            content = _gh_file(session, owner, repo, b["path"])
+            if content:
+                interesting[b["path"]] = content[:MAX_FILE_BYTES]
+
+    todos = _scan_todos({**{"README": readme}, **manifests, **interesting})
+
+    return RepoSignals(
+        name=f"{owner}/{repo}",
+        source=url,
+        description=meta.get("description"),
+        readme=readme,
+        languages=languages,
+        recent_commits=commits,
+        open_issues=issues,
+        todos=todos,
+        manifests=manifests,
+        interesting_files=interesting,
+        tree=tree,
+    )
+
+
+# ----------------------------------------------------------------- Local ----
+
+def _git_log(path: Path) -> list[str]:
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(path), "log", "-n", str(MAX_COMMITS),
+             "--date=short", "--pretty=format:%h %ad %s"],
+            capture_output=True, text=True, timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if res.returncode != 0:
+        return []
+    return res.stdout.splitlines()
+
+
+def _read_local(source: str) -> RepoSignals:
+    root = Path(source).expanduser().resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"Local repo path not found: {source}")
+
+    rel_paths: list[str] = []
+    for p in sorted(root.rglob("*")):
+        if p.is_file():
+            rel = p.relative_to(root)
+            if not _excluded(str(rel)):
+                rel_paths.append(str(rel))
+        if len(rel_paths) >= MAX_TREE * 3:
+            break
+
+    readme = ""
+    for candidate in ("README.md", "README.rst", "README.txt", "README"):
+        f = root / candidate
+        if f.is_file():
+            readme = f.read_text(errors="replace")[:MAX_README]
+            break
+
+    ext_counts: dict[str, int] = {}
+    for rel in rel_paths:
+        lang = EXT_LANGUAGE.get(Path(rel).suffix)
+        if lang:
+            ext_counts[lang] = ext_counts.get(lang, 0) + 1
+    languages = [l for l, _ in sorted(ext_counts.items(), key=lambda kv: -kv[1])[:5]]
+
+    manifests: dict[str, str] = {}
+    for rel in rel_paths:
+        p = Path(rel)
+        if p.name in MANIFEST_NAMES and len(p.parts) <= 2:
+            try:
+                manifests[rel] = (root / rel).read_text(errors="replace")[:MAX_FILE_BYTES]
+            except OSError:
+                pass
+
+    interesting: dict[str, str] = {}
+    for rel in rel_paths:
+        if len(interesting) >= MAX_INTERESTING:
+            break
+        p = Path(rel)
+        if rel in manifests or p.name in MANIFEST_NAMES:
+            continue
+        if p.suffix in SOURCE_EXTS and INTERESTING_NAME.search(p.stem):
+            full = root / rel
+            try:
+                if full.stat().st_size <= MAX_FILE_BYTES:
+                    interesting[rel] = full.read_text(errors="replace")
+            except OSError:
+                pass
+
+    todos = _scan_todos({**{"README": readme}, **manifests, **interesting})
+
+    return RepoSignals(
+        name=root.name,
+        source=str(root),
+        description=None,
+        readme=readme,
+        languages=languages,
+        recent_commits=_git_log(root),
+        open_issues=[],
+        todos=todos,
+        manifests=manifests,
+        interesting_files=interesting,
+        tree=rel_paths[:MAX_TREE],
+    )
+
+
+# ------------------------------------------------------------------ API -----
+
+def read_repo(source: str, github_token: Optional[str] = None, session=None) -> RepoSignals:
+    if source.startswith(("http://", "https://", "git@")):
+        return _read_github(source, github_token, session=session)
+    return _read_local(source)
+
+
+def read_repos(sources: list[str], github_token: Optional[str] = None) -> list[RepoSignals]:
+    out: list[RepoSignals] = []
+    for source in sources:
+        try:
+            out.append(read_repo(source, github_token))
+        except Exception as exc:
+            log.warning("Skipping repo %s: %s", source, exc)
+    return out

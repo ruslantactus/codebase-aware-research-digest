@@ -1,0 +1,134 @@
+"""Stage 2 — distill repo signals into a cached project state profile."""
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable, Optional, Union
+
+from .config import Config
+from .llm import ADAPTIVE_THINKING, parse_structured
+from .models import ProfileDraft, ProjectProfile, RepoSignals
+
+log = logging.getLogger(__name__)
+
+PROFILE_FILENAME = "profile.json"
+
+PROFILE_SYSTEM = """You are a senior engineer producing a "project state profile": a compact, \
+current picture of what a team is building RIGHT NOW, distilled from their repositories.
+
+Read the signals for what they are:
+- README/docs = intent (what the project is trying to do)
+- recent commits = motion (what is actively changing — weight this over the README when they disagree)
+- open issues and TODO/FIXME comments = pain (the specific problems they are stuck on)
+- code, configs, and file tree = approach (architectures, algorithms, hyperparameters in use)
+- dependency manifests = stack
+
+Produce:
+- summary: 3-5 sentences on what the project is and where the work stands today.
+- current_focus: 3-7 short phrases describing what is actively being worked on this week/sprint.
+- pain_points: 3-10 concrete problems or bottlenecks. Be specific; cite file paths or issue numbers when visible.
+- stack: frameworks, libraries and tools actually in use (with versions when visible).
+- keywords: 10-20 search terms useful for finding relevant research papers.
+- cross_domain_hints: 3-8 research areas OUTSIDE the project's obvious field whose techniques could \
+address the pain points (e.g. an inference-latency problem suggests distillation or consistency-model \
+literature even for a robotics project)."""
+
+
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit] + "\n…[truncated]"
+
+
+def signals_block(signals: list[RepoSignals]) -> str:
+    parts: list[str] = []
+    for s in signals:
+        sec = [f"=== Repository: {s.name} ({s.source}) ==="]
+        if s.description:
+            sec.append(f"Description: {s.description}")
+        if s.languages:
+            sec.append(f"Languages: {', '.join(s.languages)}")
+        if s.readme:
+            sec.append("--- README ---\n" + _clip(s.readme, 8000))
+        if s.recent_commits:
+            sec.append("--- Recent commits ---\n" + "\n".join(s.recent_commits))
+        if s.open_issues:
+            sec.append("--- Open issues ---\n" + "\n".join(s.open_issues))
+        if s.todos:
+            sec.append("--- TODO/FIXME markers ---\n" + "\n".join(s.todos))
+        for name, content in s.manifests.items():
+            sec.append(f"--- Manifest: {name} ---\n" + _clip(content, 3000))
+        for name, content in s.interesting_files.items():
+            sec.append(f"--- File: {name} ---\n" + _clip(content, 4000))
+        if s.tree:
+            sec.append("--- File tree (sample) ---\n" + "\n".join(s.tree[:150]))
+        parts.append("\n\n".join(sec))
+    return "\n\n\n".join(parts)
+
+
+def build_profile(client, config: Config, signals: list[RepoSignals]) -> ProjectProfile:
+    user = (
+        f"Project name: {config.project.name}\n"
+        f"Team's own description (seed): {config.project.description or '(none provided)'}\n\n"
+        f"Repository signals:\n\n{signals_block(signals) or '(no repositories configured)'}"
+    )
+    draft = parse_structured(
+        client,
+        model=config.models.analysis,
+        system=PROFILE_SYSTEM,
+        user=user,
+        output_type=ProfileDraft,
+        thinking=ADAPTIVE_THINKING,
+        max_tokens=8000,
+    )
+    return ProjectProfile(
+        **draft.model_dump(),
+        generated_at=datetime.now(timezone.utc),
+        sources=[s.source for s in signals],
+    )
+
+
+def profile_path(state_dir: Union[str, Path]) -> Path:
+    return Path(state_dir) / PROFILE_FILENAME
+
+
+def save_profile(profile: ProjectProfile, state_dir: Union[str, Path]) -> None:
+    path = profile_path(state_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(profile.model_dump_json(indent=2))
+
+
+def load_cached_profile(state_dir: Union[str, Path]) -> Optional[ProjectProfile]:
+    path = profile_path(state_dir)
+    if not path.exists():
+        return None
+    try:
+        return ProjectProfile.model_validate_json(path.read_text())
+    except Exception as exc:
+        log.warning("Ignoring corrupt profile cache at %s: %s", path, exc)
+        return None
+
+
+def get_profile(
+    client,
+    config: Config,
+    signals_loader: Callable[[], list[RepoSignals]],
+    *,
+    force_refresh: bool = False,
+) -> ProjectProfile:
+    """Return a fresh-enough profile, rebuilding from repo signals when stale."""
+    cached = load_cached_profile(config.state_dir)
+    if cached and not force_refresh:
+        age_hours = (
+            datetime.now(timezone.utc) - cached.generated_at
+        ).total_seconds() / 3600
+        if age_hours < config.profile.max_age_hours:
+            log.info("Using cached profile (%.1f h old)", age_hours)
+            return cached
+    signals = signals_loader()
+    if not signals and cached:
+        log.warning("No repo signals available; keeping stale cached profile")
+        return cached
+    profile = build_profile(client, config, signals)
+    save_profile(profile, config.state_dir)
+    log.info("Rebuilt project profile from %d repo(s)", len(signals))
+    return profile

@@ -1,0 +1,109 @@
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from research_digest.config import Config
+from research_digest.llm import ADAPTIVE_THINKING, parse_structured
+from research_digest.models import ProfileDraft, ProjectProfile, RepoSignals
+from research_digest.profiler import (
+    build_profile,
+    get_profile,
+    load_cached_profile,
+    save_profile,
+)
+
+DRAFT = ProfileDraft(
+    summary="ACT imitation learning on a 6-DoF arm.",
+    current_focus=["chunk stability"],
+    pain_points=["slow sampling in act_head.py"],
+    stack=["PyTorch"],
+    keywords=["action chunking"],
+    cross_domain_hints=["consistency models"],
+)
+
+SIGNALS = [RepoSignals(name="o/r", source="https://github.com/o/r", readme="# Robo")]
+
+
+def test_parse_structured_passes_args_and_returns_output(fake_client_factory):
+    client = fake_client_factory([DRAFT])
+    out = parse_structured(
+        client, model="claude-opus-4-8", system="sys", user="hello",
+        output_type=ProfileDraft, thinking=ADAPTIVE_THINKING,
+    )
+    assert out is DRAFT
+    call = client.messages.calls[0]
+    assert call["model"] == "claude-opus-4-8"
+    assert call["system"] == "sys"
+    assert call["thinking"] == {"type": "adaptive"}
+    assert call["output_format"] is ProfileDraft
+    assert call["messages"] == [{"role": "user", "content": "hello"}]
+
+
+def test_parse_structured_raises_on_none(fake_client_factory):
+    client = fake_client_factory([None])
+    with pytest.raises(RuntimeError):
+        parse_structured(
+            client, model="m", system="s", user="u", output_type=ProfileDraft
+        )
+
+
+def test_build_profile(fake_client_factory):
+    client = fake_client_factory([DRAFT])
+    cfg = Config.model_validate({"project": {"name": "robo", "description": "arm"}})
+    profile = build_profile(client, cfg, SIGNALS)
+    assert isinstance(profile, ProjectProfile)
+    assert profile.summary == DRAFT.summary
+    assert profile.sources == ["https://github.com/o/r"]
+    assert profile.generated_at.tzinfo is not None
+    user_msg = client.messages.calls[0]["messages"][0]["content"]
+    assert "# Robo" in user_msg
+    assert "arm" in user_msg
+
+
+def test_profile_cache_roundtrip(tmp_path):
+    profile = ProjectProfile(
+        **DRAFT.model_dump(),
+        generated_at=datetime.now(timezone.utc),
+        sources=["x"],
+    )
+    save_profile(profile, tmp_path)
+    loaded = load_cached_profile(tmp_path)
+    assert loaded == profile
+    assert load_cached_profile(tmp_path / "missing") is None
+
+
+def test_get_profile_uses_fresh_cache(tmp_path, fake_client_factory):
+    cfg = Config.model_validate({"state_dir": str(tmp_path)})
+    profile = ProjectProfile(
+        **DRAFT.model_dump(), generated_at=datetime.now(timezone.utc), sources=["x"]
+    )
+    save_profile(profile, tmp_path)
+    client = fake_client_factory([])  # any LLM call would fail
+
+    def loader():
+        raise AssertionError("loader should not be called for fresh cache")
+
+    got = get_profile(client, cfg, loader)
+    assert got == profile
+
+
+def test_get_profile_rebuilds_stale_cache(tmp_path, fake_client_factory):
+    cfg = Config.model_validate({"state_dir": str(tmp_path)})
+    old = ProjectProfile(
+        **DRAFT.model_dump(),
+        generated_at=datetime.now(timezone.utc) - timedelta(hours=48),
+        sources=["x"],
+    )
+    save_profile(old, tmp_path)
+    client = fake_client_factory([DRAFT])
+    calls = []
+
+    def loader():
+        calls.append(1)
+        return SIGNALS
+
+    got = get_profile(client, cfg, loader)
+    assert calls == [1]
+    assert got.generated_at > old.generated_at
+    # rebuilt profile is persisted
+    assert load_cached_profile(tmp_path).generated_at == got.generated_at
