@@ -152,7 +152,7 @@ def _read_github(url: str, token: Optional[str], session=None) -> RepoSignals:
         if len(interesting) >= MAX_INTERESTING:
             break
         p = Path(b["path"])
-        if p.name in MANIFEST_NAMES or b["path"] in manifests:
+        if p.name in MANIFEST_NAMES or b["path"] in manifests or p.name.startswith("."):
             continue
         if p.suffix in SOURCE_EXTS and INTERESTING_NAME.search(p.stem) and (
             b.get("size") or 0
@@ -236,7 +236,7 @@ def _read_local(source: str) -> RepoSignals:
         if len(interesting) >= MAX_INTERESTING:
             break
         p = Path(rel)
-        if rel in manifests or p.name in MANIFEST_NAMES:
+        if rel in manifests or p.name in MANIFEST_NAMES or p.name.startswith("."):
             continue
         if p.suffix in SOURCE_EXTS and INTERESTING_NAME.search(p.stem):
             full = root / rel

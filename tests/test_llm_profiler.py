@@ -107,3 +107,18 @@ def test_get_profile_rebuilds_stale_cache(tmp_path, fake_client_factory):
     assert got.generated_at > old.generated_at
     # rebuilt profile is persisted
     assert load_cached_profile(tmp_path).generated_at == got.generated_at
+
+
+def test_get_client_raises_friendly_error_without_credentials(monkeypatch):
+    import anthropic
+
+    from research_digest import llm
+
+    class BareClient:
+        api_key = None
+        auth_token = None
+        credentials = None
+
+    monkeypatch.setattr(anthropic, "Anthropic", lambda: BareClient())
+    with pytest.raises(llm.CredentialsError):
+        llm.get_client()

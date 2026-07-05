@@ -8,6 +8,8 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+import anthropic
+
 from . import llm
 from .config import load_config
 from .memory import Memory
@@ -152,6 +154,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         return args.func(args)
     except FileNotFoundError as exc:
         print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except llm.CredentialsError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except anthropic.APIError as exc:
+        print(f"Anthropic API error: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         print("Interrupted.", file=sys.stderr)

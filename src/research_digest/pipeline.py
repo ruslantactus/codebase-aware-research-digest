@@ -60,6 +60,25 @@ def run_pipeline(
         )
         return None
 
+    if not unseen:
+        # Nothing new since the last run. Never clobber an existing digest for
+        # today with an empty one, and skip the LLM stages entirely.
+        existing = Path(config.delivery.output_dir) / f"{run_date.isoformat()}.md"
+        if existing.exists():
+            log.info("No new papers; keeping today's existing digest %s", existing)
+            return existing
+        cached = load_cached_profile(config.state_dir)
+        digest = Digest(
+            run_date=run_date,
+            project_name=config.project.name,
+            profile_summary=cached.summary if cached else "",
+            categories=config.arxiv.categories,
+            papers_scanned=0,
+            papers_triaged=0,
+            items=[],
+        )
+        return deliver(render_digest(digest), digest, config)
+
     if client is None:
         client = llm.get_client()
 

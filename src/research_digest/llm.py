@@ -11,10 +11,23 @@ T = TypeVar("T", bound=BaseModel)
 ADAPTIVE_THINKING = {"type": "adaptive"}
 
 
+class CredentialsError(RuntimeError):
+    """Raised when no Anthropic credentials can be resolved."""
+
+
 def get_client() -> anthropic.Anthropic:
     # Resolves credentials from ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN,
-    # or an `ant auth login` profile.
-    return anthropic.Anthropic()
+    # or an `ant auth login` profile. Failing here (instead of deep inside the
+    # first request) lets the CLI print a friendly message.
+    client = anthropic.Anthropic()
+    if not any(
+        getattr(client, attr, None) for attr in ("api_key", "auth_token", "credentials")
+    ):
+        raise CredentialsError(
+            "No Anthropic credentials found. Export ANTHROPIC_API_KEY (or "
+            "ANTHROPIC_AUTH_TOKEN, or log in with `ant auth login`), then retry."
+        )
+    return client
 
 
 def parse_structured(

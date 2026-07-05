@@ -68,3 +68,18 @@ def test_schedule_prints_cron_line(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "30 7 * * *" in out
     assert "launchagent" in out.lower() or "launchd" in out.lower()
+
+
+def test_missing_credentials_is_friendly_error(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config.yaml").write_text("project:\n  name: x\n")
+    from research_digest.llm import CredentialsError
+
+    def fake_get_client():
+        raise CredentialsError("No Anthropic credentials found. Export ANTHROPIC_API_KEY.")
+
+    monkeypatch.setattr(cli.llm, "get_client", fake_get_client)
+    assert cli.main(["profile", "--refresh"]) == 1
+    err = capsys.readouterr().err
+    assert "ANTHROPIC_API_KEY" in err
+    assert "Traceback" not in err

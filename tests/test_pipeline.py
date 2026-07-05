@@ -76,7 +76,7 @@ def test_full_run_writes_digest_and_memory(tmp_path, monkeypatch, fake_client_fa
     assert mem.data["seen"]["2507.00002"]["included"] is False
 
 
-def test_second_run_skips_seen_papers(tmp_path, monkeypatch, fake_client_factory, make_paper):
+def test_second_run_keeps_existing_digest(tmp_path, monkeypatch, fake_client_factory, make_paper):
     cfg = _seed(tmp_path, monkeypatch, make_paper)
     first = fake_client_factory(
         [
@@ -85,12 +85,26 @@ def test_second_run_skips_seen_papers(tmp_path, monkeypatch, fake_client_factory
         ]
     )
     pipeline.run_pipeline(cfg, client=first)
-    # Second run: same fetched papers, but all are already seen. A client with no
-    # queued outputs proves no triage/analysis calls happen.
+    # Second run: same fetched papers, all already seen. A client with no queued
+    # outputs proves no triage/analysis calls happen — and the real digest from
+    # the first run must NOT be clobbered by an empty one.
     empty_client = fake_client_factory([])
     path = pipeline.run_pipeline(cfg, client=empty_client)
     assert path is not None
-    assert "Nothing cleared the bar" in path.read_text()
+    assert "Winner" in path.read_text()
+
+
+def test_no_new_papers_and_no_existing_digest_writes_honest_empty(
+    tmp_path, monkeypatch, fake_client_factory, make_paper
+):
+    cfg = _config(tmp_path)
+    save_profile(_fresh_profile(), cfg.state_dir)
+    monkeypatch.setattr(pipeline, "fetch_recent_papers", lambda *a, **k: [])
+    path = pipeline.run_pipeline(cfg, client=fake_client_factory([]))
+    assert path is not None
+    text = path.read_text()
+    assert "Nothing cleared the bar" in text
+    assert "ACT imitation learning." in text  # profile summary from cache
 
 
 def test_dry_run_makes_no_llm_calls_and_writes_nothing(tmp_path, monkeypatch, fake_client_factory, make_paper):
