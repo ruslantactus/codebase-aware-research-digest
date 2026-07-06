@@ -30,8 +30,10 @@ class RepoSignals(BaseModel):
     source: str  # URL or local path
     description: Optional[str] = None
     readme: str = ""
+    docs: dict[str, str] = Field(default_factory=dict)  # path -> content
     languages: list[str] = Field(default_factory=list)
     recent_commits: list[str] = Field(default_factory=list)
+    pull_requests: list[str] = Field(default_factory=list)
     open_issues: list[str] = Field(default_factory=list)
     todos: list[str] = Field(default_factory=list)
     manifests: dict[str, str] = Field(default_factory=dict)
@@ -55,6 +57,7 @@ class ProjectProfile(ProfileDraft):
 
     generated_at: datetime
     sources: list[str] = Field(default_factory=list)
+    repos: list[str] = Field(default_factory=list)  # configured repo list at build time
 
     def compact(self) -> str:
         """Plain-text form injected into triage/analysis prompts."""

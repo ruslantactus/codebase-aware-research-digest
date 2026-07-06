@@ -6,7 +6,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from research_digest.repo_reader import MAX_ISSUES, _git_log, parse_github_url, read_repo, read_repos
+from research_digest.repo_reader import (
+    MAX_DOC_FILES,
+    MAX_ISSUES,
+    MAX_PRS,
+    _git_log,
+    parse_github_url,
+    read_repo,
+    read_repos,
+)
 
 
 def _b64(text):
@@ -33,14 +41,23 @@ class FakeGithubSession:
                 {"number": 42, "title": "Slow inference", "body": "sampling loop in act_head.py is slow"},
                 {"number": 43, "title": "A PR", "body": "", "pull_request": {"url": "x"}},
             ],
+            "/repos/o/r/pulls": [
+                {"number": 7, "title": "Faster sampler", "body": "vectorize the act_head loop\nmore detail"},
+            ],
             "/repos/o/r/git/trees/main": {"tree": [
                 {"path": "train.py", "type": "blob", "size": 100},
                 {"path": "requirements.txt", "type": "blob", "size": 50},
                 {"path": "node_modules/junk.js", "type": "blob", "size": 10},
+                {"path": "README.md", "type": "blob", "size": 40},
+                {"path": "DESIGN.md", "type": "blob", "size": 60},
+                {"path": "CHANGELOG.md", "type": "blob", "size": 30},
+                {"path": "docs/architecture.md", "type": "blob", "size": 70},
                 {"path": "src", "type": "tree"},
             ]},
             "/repos/o/r/contents/train.py": {"content": _b64("# TODO: speed up sampling\nimport torch\n"), "encoding": "base64"},
             "/repos/o/r/contents/requirements.txt": {"content": _b64("torch==2.1\n"), "encoding": "base64"},
+            "/repos/o/r/contents/DESIGN.md": {"content": _b64("Chunked action decoding design"), "encoding": "base64"},
+            "/repos/o/r/contents/docs/architecture.md": {"content": _b64("Policy server architecture"), "encoding": "base64"},
             "/repos/o/r": {"description": "robot arm policies", "default_branch": "main"},
         }
         self.headers = {}
@@ -61,6 +78,12 @@ def test_read_github_repo():
     assert any("fix sampler" in c for c in signals.recent_commits)
     assert any("#42" in i and "Slow inference" in i for i in signals.open_issues)
     assert all("#43" not in i for i in signals.open_issues)  # PRs excluded
+    assert any("#7" in p and "Faster sampler" in p for p in signals.pull_requests)
+    assert any("vectorize the act_head loop" in p for p in signals.pull_requests)
+    assert "Chunked action decoding design" in signals.docs["DESIGN.md"]
+    assert "Policy server architecture" in signals.docs["docs/architecture.md"]
+    assert "README.md" not in signals.docs
+    assert "CHANGELOG.md" not in signals.docs
     assert "requirements.txt" in signals.manifests
     assert "train.py" in signals.interesting_files
     assert any("TODO: speed up sampling" in t for t in signals.todos)
@@ -86,6 +109,7 @@ def test_read_local_repo(tmp_path, monkeypatch):
     assert any("FIXME: unstable chunks" in t for t in signals.todos)
     assert any("fix sampler" in c for c in signals.recent_commits)
     assert "Python" in signals.languages
+    assert signals.pull_requests == []  # no PRs for local repos
 
 
 def test_read_repos_continues_on_error(tmp_path):
@@ -161,6 +185,29 @@ def test_github_contents_path_is_url_quoted():
     assert "TODO: quoted fetch works" in signals.interesting_files["train#v2.py"]
 
 
+def test_github_pr_fetch_failure_degrades_gracefully():
+    session = FakeGithubSession()
+    del session.routes["/repos/o/r/pulls"]  # /pulls now 404s
+    signals = read_repo("https://github.com/o/r", session=session)
+    assert signals.pull_requests == []
+    assert "ACT policy" in signals.readme  # rest of the read survives
+
+
+def test_github_pr_list_capped():
+    session = FakeGithubSession()
+    session.routes["/repos/o/r/pulls"] = [
+        {"number": n, "title": f"PR {n}", "body": ""} for n in range(1, 31)
+    ]
+    signals = read_repo("https://github.com/o/r", session=session)
+    assert len(signals.pull_requests) == MAX_PRS
+
+
+def test_github_docs_truncated_to_file_cap(monkeypatch):
+    monkeypatch.setattr("research_digest.repo_reader.MAX_FILE_BYTES", 10)
+    signals = read_repo("https://github.com/o/r", session=FakeGithubSession())
+    assert signals.docs["DESIGN.md"] == "Chunked ac"
+
+
 def _no_git(monkeypatch):
     monkeypatch.setattr(
         subprocess, "run",
@@ -191,6 +238,44 @@ def test_local_readme_permission_error_skipped(tmp_path, monkeypatch):
     signals = read_repo(str(tmp_path))
     assert signals.readme == ""
     assert "main.py" in signals.interesting_files
+
+
+def test_local_docs_collected_excluding_boilerplate(tmp_path, monkeypatch):
+    _no_git(monkeypatch)
+    (tmp_path / "README.md").write_text("# readme")
+    (tmp_path / "DESIGN.md").write_text("chunking design notes")
+    (tmp_path / "CHANGELOG.md").write_text("v0.1")
+    (tmp_path / "LICENSE.md").write_text("MIT")
+    (tmp_path / "CODE_OF_CONDUCT.md").write_text("be nice")
+    (tmp_path / "CONTRIBUTING.rst").write_text("how to contribute")
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+    (docs_dir / "architecture.md").write_text("system architecture")
+    signals = read_repo(str(tmp_path))
+    assert set(signals.docs) == {"DESIGN.md", "docs/architecture.md"}
+    assert "chunking design notes" in signals.docs["DESIGN.md"]
+    assert "system architecture" in signals.docs["docs/architecture.md"]
+
+
+def test_local_docs_cap_prefers_root_files(tmp_path, monkeypatch):
+    _no_git(monkeypatch)
+    for i in range(4):
+        (tmp_path / f"doc{i}.md").write_text(f"root doc {i}")
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+    for i in range(4):
+        (docs_dir / f"guide{i}.md").write_text(f"guide {i}")
+    signals = read_repo(str(tmp_path))
+    assert len(signals.docs) == MAX_DOC_FILES
+    assert list(signals.docs) == [f"doc{i}.md" for i in range(4)] + ["docs/guide0.md"]
+
+
+def test_local_docs_truncated_to_file_cap(tmp_path, monkeypatch):
+    _no_git(monkeypatch)
+    monkeypatch.setattr("research_digest.repo_reader.MAX_FILE_BYTES", 10)
+    (tmp_path / "DESIGN.md").write_text("x" * 100)
+    signals = read_repo(str(tmp_path))
+    assert signals.docs["DESIGN.md"] == "x" * 10
 
 
 def test_local_symlinks_not_followed(tmp_path, monkeypatch):

@@ -49,8 +49,12 @@ def signals_block(signals: list[RepoSignals]) -> str:
             sec.append(f"Languages: {', '.join(s.languages)}")
         if s.readme:
             sec.append("--- README ---\n" + _clip(s.readme, 8000))
+        for name, content in s.docs.items():
+            sec.append(f"--- Doc/design note: {name} ---\n" + _clip(content, 4000))
         if s.recent_commits:
             sec.append("--- Recent commits ---\n" + "\n".join(s.recent_commits))
+        if s.pull_requests:
+            sec.append("--- Open pull requests ---\n" + "\n".join(s.pull_requests))
         if s.open_issues:
             sec.append("--- Open issues ---\n" + "\n".join(s.open_issues))
         if s.todos:
@@ -84,6 +88,7 @@ def build_profile(client, config: Config, signals: list[RepoSignals]) -> Project
         **draft.model_dump(),
         generated_at=datetime.now(timezone.utc),
         sources=[s.source for s in signals],
+        repos=list(config.repos),
     )
 
 
@@ -97,8 +102,12 @@ def save_profile(profile: ProjectProfile, state_dir: Union[str, Path]) -> None:
     path.write_text(profile.model_dump_json(indent=2))
 
 
-def is_fresh(profile: ProjectProfile, max_age_hours: float) -> bool:
-    """True when the profile was generated within the last max_age_hours."""
+def is_fresh(profile: ProjectProfile, max_age_hours: float, repos: list[str]) -> bool:
+    """True when the profile was generated within the last max_age_hours AND
+    was built from the same configured repo list (order-insensitive). Old
+    caches without a repo list count as stale once repos are configured."""
+    if sorted(profile.repos) != sorted(repos):
+        return False
     age_hours = (
         datetime.now(timezone.utc) - profile.generated_at
     ).total_seconds() / 3600
@@ -125,7 +134,9 @@ def get_profile(
 ) -> ProjectProfile:
     """Return a fresh-enough profile, rebuilding from repo signals when stale."""
     cached = load_cached_profile(config.state_dir)
-    if cached and not force_refresh and is_fresh(cached, config.profile.max_age_hours):
+    if cached and not force_refresh and is_fresh(
+        cached, config.profile.max_age_hours, config.repos
+    ):
         log.info(
             "Using cached profile (generated %s UTC)",
             f"{cached.generated_at:%Y-%m-%d %H:%M}",

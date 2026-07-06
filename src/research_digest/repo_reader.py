@@ -32,6 +32,10 @@ INTERESTING_NAME = re.compile(
     r"(train|config|model|policy|pipeline|agent|eval|infer|main)", re.IGNORECASE
 )
 SOURCE_EXTS = {".py", ".yaml", ".yml", ".toml", ".json", ".rs", ".go", ".ts", ".js", ".cpp", ".c"}
+DOC_EXTS = {".md", ".rst"}
+DOC_BOILERPLATE = re.compile(
+    r"^(readme|changelog|license|code_of_conduct|contributing)", re.IGNORECASE
+)
 TODO_RE = re.compile(r"\b(TODO|FIXME|HACK|XXX)\b[:\s]")
 EXT_LANGUAGE = {
     ".py": "Python", ".ts": "TypeScript", ".tsx": "TypeScript", ".js": "JavaScript",
@@ -46,6 +50,8 @@ MAX_README = 20_000
 MAX_TODOS = 40
 MAX_COMMITS = 30
 MAX_ISSUES = 30
+MAX_PRS = 20
+MAX_DOC_FILES = 5
 
 
 def parse_github_url(url: str) -> tuple[str, str]:
@@ -59,6 +65,22 @@ def parse_github_url(url: str) -> tuple[str, str]:
 
 def _excluded(path: str) -> bool:
     return any(part in EXCLUDE_DIRS for part in Path(path).parts)
+
+
+def _select_doc_paths(paths: list[str]) -> list[str]:
+    """Pick documentation files: root-level *.md/*.rst (minus the README and
+    boilerplate), then files under a top-level docs/ directory."""
+    root_docs: list[str] = []
+    dir_docs: list[str] = []
+    for path in paths:
+        p = Path(path)
+        if p.suffix.lower() not in DOC_EXTS:
+            continue
+        if len(p.parts) == 1 and not DOC_BOILERPLATE.match(p.name):
+            root_docs.append(path)
+        elif len(p.parts) > 1 and p.parts[0] == "docs":
+            dir_docs.append(path)
+    return (sorted(root_docs) + sorted(dir_docs))[:MAX_DOC_FILES]
 
 
 def _scan_todos(contents: dict[str, str]) -> list[str]:
@@ -132,6 +154,13 @@ def _read_github(url: str, token: Optional[str], session=None) -> RepoSignals:
         date = (c.get("commit", {}).get("author") or {}).get("date", "")[:10]
         commits.append(f"{c.get('sha', '')[:7]} {date} {msg}")
 
+    prs = []
+    for p in (_gh_get(session, f"{base}/pulls", {"state": "open", "per_page": 30}) or []):
+        body = " ".join((p.get("body") or "").split())[:200]
+        prs.append(f"#{p.get('number')} {p.get('title', '')} — {body}")
+        if len(prs) >= MAX_PRS:
+            break
+
     issues = []
     # /issues mixes in PRs, so over-fetch and cap after filtering them out.
     for i in (_gh_get(session, f"{base}/issues", {"state": "open", "per_page": 100}) or []):
@@ -157,6 +186,12 @@ def _read_github(url: str, token: Optional[str], session=None) -> RepoSignals:
             if content:
                 manifests[b["path"]] = content[:MAX_FILE_BYTES]
 
+    docs: dict[str, str] = {}
+    for path in _select_doc_paths([b["path"] for b in blobs]):
+        content = _gh_file(session, owner, repo, path)
+        if content:
+            docs[path] = content[:MAX_FILE_BYTES]
+
     interesting: dict[str, str] = {}
     for b in blobs:
         if len(interesting) >= MAX_INTERESTING:
@@ -178,8 +213,10 @@ def _read_github(url: str, token: Optional[str], session=None) -> RepoSignals:
         source=url,
         description=meta.get("description"),
         readme=readme,
+        docs=docs,
         languages=languages,
         recent_commits=commits,
+        pull_requests=prs,
         open_issues=issues,
         todos=todos,
         manifests=manifests,
@@ -260,6 +297,13 @@ def _read_local(source: str) -> RepoSignals:
             except OSError:
                 pass
 
+    docs: dict[str, str] = {}
+    for rel in _select_doc_paths(rel_paths):
+        try:
+            docs[rel] = (root / rel).read_text(errors="replace")[:MAX_FILE_BYTES]
+        except OSError:
+            pass
+
     interesting: dict[str, str] = {}
     for rel in rel_paths:
         if len(interesting) >= MAX_INTERESTING:
@@ -282,8 +326,10 @@ def _read_local(source: str) -> RepoSignals:
         source=str(root),
         description=None,
         readme=readme,
+        docs=docs,
         languages=languages,
         recent_commits=_git_log(root),
+        pull_requests=[],
         open_issues=[],
         todos=todos,
         manifests=manifests,

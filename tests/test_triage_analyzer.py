@@ -156,6 +156,18 @@ def test_analyze_skips_failed_calls_and_reports_them(fake_client_factory, make_p
     assert failed == {"2507.00001"}
 
 
+def test_analysis_prompt_asks_for_stack_compatibility_judgment(
+    fake_client_factory, make_paper
+):
+    client = fake_client_factory([_assessment()])
+    analyze_papers(
+        client, model="m", profile=PROFILE, papers=[make_paper()], filter_cfg=FilterConfig()
+    )
+    system = client.messages.calls[0]["system"]
+    assert "drops cleanly into the team's existing stack" in system
+    assert "block or complicate integration" in system
+
+
 def test_analyze_raises_when_every_paper_fails(fake_client_factory, make_paper):
     papers = [make_paper("2507.00001"), make_paper("2507.00002")]
     client = fake_client_factory([RuntimeError("down"), RuntimeError("down")])

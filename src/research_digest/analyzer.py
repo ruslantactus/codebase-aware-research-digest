@@ -22,7 +22,9 @@ When including a paper, write for an engineer on this team:
 - why_it_matters: tie it to specific parts of THIS system — name the pain point, issue, or focus \
 area it addresses. No generic claims.
 - how_to_try: the minimal concrete experiment — which file/module to touch (use real paths from the \
-profile when they fit), the steps, the expected effect, and a rough effort estimate.
+profile when they fit), the steps, the expected effect, and a rough effort estimate. State explicitly \
+whether the method drops cleanly into the team's existing stack — name the relevant framework or \
+dependency from the profile — or what would block or complicate integration.
 - evidence: list the profile items (pain points, issues, file paths, focus areas) that drove this \
 recommendation, so the team can see why it was suggested.
 - code_url: if the abstract or comment mentions released code, put the URL here; otherwise null.

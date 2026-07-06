@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -10,6 +11,7 @@ from research_digest.profiler import (
     get_profile,
     load_cached_profile,
     save_profile,
+    signals_block,
 )
 
 DRAFT = ProfileDraft(
@@ -63,6 +65,25 @@ def test_parse_structured_wraps_validation_error(fake_client_factory):
         )
     assert "schema validation" in str(excinfo.value)
     assert "max_tokens" in str(excinfo.value)
+
+
+def test_signals_block_renders_prs_and_docs():
+    block = signals_block([RepoSignals(
+        name="o/r",
+        source="s",
+        recent_commits=["abc1234 2026-07-01 fix sampler"],
+        pull_requests=["#7 Faster sampler — vectorize the loop"],
+        docs={"DESIGN.md": "chunking design notes"},
+    )])
+    assert "Open pull requests" in block
+    assert "#7 Faster sampler" in block
+    assert "DESIGN.md" in block
+    assert "chunking design notes" in block
+
+
+def test_signals_block_omits_empty_prs():
+    block = signals_block([RepoSignals(name="o/r", source="s")])
+    assert "Open pull requests" not in block
 
 
 def test_build_profile(fake_client_factory):
@@ -125,6 +146,73 @@ def test_get_profile_rebuilds_stale_cache(tmp_path, fake_client_factory):
     assert got.generated_at > old.generated_at
     # rebuilt profile is persisted
     assert load_cached_profile(tmp_path).generated_at == got.generated_at
+
+
+def test_get_profile_cache_hit_with_same_repos(tmp_path, fake_client_factory):
+    cfg = Config.model_validate({"state_dir": str(tmp_path), "repos": ["b", "a"]})
+    profile = ProjectProfile(
+        **DRAFT.model_dump(), generated_at=datetime.now(timezone.utc),
+        sources=["x"], repos=["a", "b"],  # order must not matter
+    )
+    save_profile(profile, tmp_path)
+    client = fake_client_factory([])
+
+    def loader():
+        raise AssertionError("loader should not be called for a matching cache")
+
+    assert get_profile(client, cfg, loader) == profile
+
+
+def test_get_profile_rebuilds_when_repo_list_changes(tmp_path, fake_client_factory):
+    cfg = Config.model_validate({"state_dir": str(tmp_path), "repos": ["a"]})
+    profile = ProjectProfile(
+        **DRAFT.model_dump(), generated_at=datetime.now(timezone.utc),
+        sources=["x"], repos=["a", "removed"],
+    )
+    save_profile(profile, tmp_path)
+    client = fake_client_factory([DRAFT])
+    calls = []
+
+    def loader():
+        calls.append(1)
+        return SIGNALS
+
+    got = get_profile(client, cfg, loader)
+    assert calls == [1]
+    assert got.repos == ["a"]
+    assert load_cached_profile(tmp_path).repos == ["a"]
+
+
+def _write_legacy_profile(state_dir):
+    # A cache written before ProjectProfile grew the repos field.
+    profile = ProjectProfile(
+        **DRAFT.model_dump(), generated_at=datetime.now(timezone.utc), sources=["x"]
+    )
+    data = json.loads(profile.model_dump_json())
+    del data["repos"]
+    path = state_dir / "profile.json"
+    path.write_text(json.dumps(data))
+
+
+def test_legacy_cache_is_stale_when_repos_configured(tmp_path, fake_client_factory):
+    cfg = Config.model_validate({"state_dir": str(tmp_path), "repos": ["a"]})
+    _write_legacy_profile(tmp_path)
+    client = fake_client_factory([DRAFT])
+    got = get_profile(client, cfg, lambda: SIGNALS)
+    assert got.repos == ["a"]  # rebuilt, not the legacy cache
+
+
+def test_legacy_cache_still_used_when_no_repos_configured(tmp_path, fake_client_factory):
+    cfg = Config.model_validate({"state_dir": str(tmp_path)})  # seed-description-only
+    _write_legacy_profile(tmp_path)
+    client = fake_client_factory([])  # any LLM call would fail
+
+    def loader():
+        raise AssertionError("loader should not be called for a matching cache")
+
+    got = get_profile(client, cfg, loader)
+    assert got.summary == DRAFT.summary
+    assert got.repos == []
 
 
 def test_get_client_raises_friendly_error_without_credentials(monkeypatch):

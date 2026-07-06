@@ -35,7 +35,9 @@ def cmd_init(args) -> int:
 def cmd_profile(args) -> int:
     config = load_config(args.config)
     profile = None if args.refresh else load_cached_profile(config.state_dir)
-    if profile is not None and not is_fresh(profile, config.profile.max_age_hours):
+    if profile is not None and not is_fresh(
+        profile, config.profile.max_age_hours, config.repos
+    ):
         profile = None  # stale cache: rebuild below
     if profile is None:
         client = llm.get_client()
