@@ -28,6 +28,12 @@ class ArxivConfig(BaseModel):
     max_results: int = 500
 
 
+class SourcesConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    hf_daily_papers: bool = True
+
+
 class FilterConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -65,6 +71,7 @@ class Config(BaseModel):
     repos: list[str] = Field(default_factory=list)
     github_token_env: str = "GITHUB_TOKEN"
     arxiv: ArxivConfig = Field(default_factory=ArxivConfig)
+    sources: SourcesConfig = Field(default_factory=SourcesConfig)
     filter: FilterConfig = Field(default_factory=FilterConfig)
     models: ModelsConfig = Field(default_factory=ModelsConfig)
     profile: ProfileConfig = Field(default_factory=ProfileConfig)

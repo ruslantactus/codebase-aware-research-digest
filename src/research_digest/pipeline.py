@@ -12,13 +12,29 @@ from .arxiv_client import fetch_recent_papers
 from .config import Config
 from .deliver import deliver
 from .digest import render_digest
+from .hf_papers import fetch_daily_papers
 from .memory import Memory
-from .models import Digest
+from .models import Digest, Paper
 from .profiler import get_profile, load_cached_profile
 from .repo_reader import read_repos
 from .triage import triage_papers
 
 log = logging.getLogger(__name__)
+
+
+def _merge_papers(arxiv_papers: list[Paper], hf_papers: list[Paper]) -> list[Paper]:
+    """Union of both sources. On duplicate ids the arXiv copy wins, but inherits
+    the HF code_url when it has none of its own (papers that ship code)."""
+    by_id = {p.arxiv_id: p for p in arxiv_papers}
+    merged = list(arxiv_papers)
+    for paper in hf_papers:
+        kept = by_id.get(paper.arxiv_id)
+        if kept is None:
+            by_id[paper.arxiv_id] = paper
+            merged.append(paper)
+        elif paper.code_url and not kept.code_url:
+            kept.code_url = paper.code_url
+    return merged
 
 
 def run_pipeline(
@@ -34,13 +50,23 @@ def run_pipeline(
     run_date = now.date()
     memory = Memory.load(config.state_dir)
 
-    log.info("Stage 1 — fetching new papers from arXiv…")
+    log.info("Stage 1 — fetching new papers…")
     papers = fetch_recent_papers(
         config.arxiv.categories,
         config.arxiv.lookback_days,
         config.arxiv.max_results,
         now=now,
     )
+    if config.sources.hf_daily_papers:
+        # Secondary source; any failure degrades the run to arXiv-only.
+        try:
+            hf_papers = fetch_daily_papers(
+                lookback_days=config.arxiv.lookback_days, now=now
+            )
+        except Exception as exc:
+            log.warning("HF daily papers fetch failed (%s); continuing with arXiv only", exc)
+        else:
+            papers = _merge_papers(papers, hf_papers)
     unseen = memory.filter_unseen(papers)
     log.info(
         "%d fetched, %d unseen (%d already in memory)",

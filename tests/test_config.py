@@ -52,6 +52,25 @@ state_dir: .state
     assert cfg.state_dir == ".state"
 
 
+def test_legacy_config_without_sources_block_defaults_hf_on(tmp_path):
+    p = tmp_path / "config.yaml"
+    p.write_text("project:\n  name: robo\n")
+    assert load_config(p).sources.hf_daily_papers is True
+
+
+def test_sources_hf_daily_papers_can_be_disabled(tmp_path):
+    p = tmp_path / "config.yaml"
+    p.write_text("sources:\n  hf_daily_papers: false\n")
+    assert load_config(p).sources.hf_daily_papers is False
+
+
+def test_unknown_sources_key_raises_config_error(tmp_path):
+    p = tmp_path / "config.yaml"
+    p.write_text("sources:\n  hf_papers: true\n")
+    with pytest.raises(ConfigError, match="sources.hf_papers"):
+        load_config(p)
+
+
 def test_models_backend_accepts_known_values(tmp_path):
     p = tmp_path / "config.yaml"
     p.write_text("models:\n  backend: claude-code\n")

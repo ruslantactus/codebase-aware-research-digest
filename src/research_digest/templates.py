@@ -30,6 +30,13 @@ arxiv:
   lookback_days: 4
   max_results: 500      # hard cap per run
 
+sources:
+  # Hugging Face daily papers (https://huggingface.co/papers), the community-
+  # curated successor to Papers with Code. Adds papers arXiv category search
+  # can miss, plus code links for papers that ship code. Unofficial API — if
+  # it fails, the run continues on arXiv alone. Set false to disable.
+  hf_daily_papers: true
+
 filter:
   triage_threshold: 6   # 0-10; papers below this never reach deep review
   min_relevance: 6      # deep-review score bars (0-10)

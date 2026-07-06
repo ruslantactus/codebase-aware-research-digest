@@ -21,6 +21,7 @@ class Paper(BaseModel):
     abs_url: str = ""
     pdf_url: str = ""
     comment: Optional[str] = None  # often mentions released code
+    code_url: Optional[str] = None  # from secondary sources (e.g. HF daily papers)
 
 
 class RepoSignals(BaseModel):

@@ -46,6 +46,7 @@ def _seed(tmp_path, monkeypatch, make_paper):
         make_paper("2507.00002", title="Loser"),
     ]
     monkeypatch.setattr(pipeline, "fetch_recent_papers", lambda *a, **k: papers)
+    monkeypatch.setattr(pipeline, "fetch_daily_papers", lambda *a, **k: [])
     return cfg
 
 
@@ -105,6 +106,7 @@ def test_no_new_papers_and_no_existing_digest_writes_honest_empty(
     cfg = _config(tmp_path)
     save_profile(_fresh_profile(), cfg.state_dir)
     monkeypatch.setattr(pipeline, "fetch_recent_papers", lambda *a, **k: [])
+    monkeypatch.setattr(pipeline, "fetch_daily_papers", lambda *a, **k: [])
     path = pipeline.run_pipeline(cfg, backend=fake_backend_factory([]))
     assert path is not None
     text = path.read_text()
@@ -157,6 +159,94 @@ def test_paper_with_failed_analysis_stays_unseen(tmp_path, monkeypatch, fake_bac
     mem = Memory.load(cfg.state_dir)
     assert "2507.00001" in mem.data["seen"]
     assert "2507.00002" not in mem.data["seen"]  # failed analysis -> retried
+
+
+def test_hf_merge_keeps_arxiv_copy_and_enriches_code_url(
+    tmp_path, monkeypatch, fake_backend_factory, make_paper
+):
+    cfg = _config(tmp_path)
+    save_profile(_fresh_profile(), cfg.state_dir)
+    arxiv_papers = [
+        make_paper("2507.00001", title="Winner"),
+        make_paper("2507.00002", title="Loser"),
+    ]
+    hf_papers = [
+        # Overlaps an arXiv paper: HF metadata must lose, but its code link wins.
+        make_paper("2507.00001", title="HF Duplicate", code_url="https://github.com/x/y"),
+        make_paper("2507.00099", title="HF Gem", code_url="https://github.com/x/gem"),
+    ]
+    monkeypatch.setattr(pipeline, "fetch_recent_papers", lambda *a, **k: arxiv_papers)
+    monkeypatch.setattr(pipeline, "fetch_daily_papers", lambda *a, **k: hf_papers)
+    captured = {}
+    real_triage = pipeline.triage_papers
+    def spy(*args, **kwargs):
+        captured["papers"] = kwargs["papers"]
+        return real_triage(*args, **kwargs)
+    monkeypatch.setattr(pipeline, "triage_papers", spy)
+    backend = fake_backend_factory(
+        [
+            TriageBatch(
+                results=[
+                    TriageResult(arxiv_id="2507.00001", score=9, reason="hit"),
+                    TriageResult(arxiv_id="2507.00002", score=2, reason="miss"),
+                    TriageResult(arxiv_id="2507.00099", score=8, reason="hit"),
+                ]
+            ),
+            PaperAssessment(
+                include=True, relevance=9, actionability=8, impact_vs_effort=7,
+                what_it_is="w", why_it_matters="y", how_to_try="h",
+            ),
+            PaperAssessment(
+                include=True, relevance=8, actionability=7, impact_vs_effort=7,
+                what_it_is="w", why_it_matters="y", how_to_try="h",
+            ),
+        ]
+    )
+    path = pipeline.run_pipeline(cfg, backend=backend)
+    by_id = {p.arxiv_id: p for p in captured["papers"]}
+    assert set(by_id) == {"2507.00001", "2507.00002", "2507.00099"}
+    assert by_id["2507.00001"].title == "Winner"  # arXiv copy kept
+    assert by_id["2507.00001"].code_url == "https://github.com/x/y"  # HF enrichment
+    text = path.read_text()
+    assert "**Scanned:** 3 new papers" in text  # merged total, honestly counted
+    assert "HF Gem" in text  # HF-only paper flows through triage + analysis
+
+
+def test_hf_fetch_failure_degrades_to_arxiv_only(
+    tmp_path, monkeypatch, fake_backend_factory, make_paper, caplog
+):
+    cfg = _seed(tmp_path, monkeypatch, make_paper)
+    def boom(*a, **k):
+        raise RuntimeError("hf outage")
+    monkeypatch.setattr(pipeline, "fetch_daily_papers", boom)
+    backend = fake_backend_factory(
+        [
+            TriageBatch(
+                results=[
+                    TriageResult(arxiv_id="2507.00001", score=9, reason="hit"),
+                    TriageResult(arxiv_id="2507.00002", score=2, reason="miss"),
+                ]
+            ),
+            PaperAssessment(
+                include=True, relevance=9, actionability=8, impact_vs_effort=7,
+                what_it_is="w", why_it_matters="y", how_to_try="h",
+            ),
+        ]
+    )
+    with caplog.at_level("WARNING"):
+        path = pipeline.run_pipeline(cfg, backend=backend)
+    assert path is not None and "Winner" in path.read_text()
+    assert any("HF daily papers fetch failed" in r.message for r in caplog.records)
+
+
+def test_hf_source_disabled_skips_fetch(tmp_path, monkeypatch, fake_backend_factory, make_paper):
+    cfg = _seed(tmp_path, monkeypatch, make_paper)
+    cfg.sources.hf_daily_papers = False
+    def fail(*a, **k):
+        raise AssertionError("fetch_daily_papers must not be called when disabled")
+    monkeypatch.setattr(pipeline, "fetch_daily_papers", fail)
+    path = pipeline.run_pipeline(cfg, dry_run=True, backend=fake_backend_factory([]))
+    assert path is None
 
 
 def test_same_day_rerun_with_new_papers_writes_suffixed_digest(
