@@ -4,6 +4,16 @@ from __future__ import annotations
 from .models import Digest, DigestItem
 
 
+def _section(label: str, text: str) -> list[str]:
+    """One labeled section. The model emits '- ' bullet lines for the why/how
+    fields; render those as a real markdown list under the bold label. Prose
+    (or anything else) renders as-is after the label."""
+    text = (text or "").strip()
+    if text.startswith("- "):
+        return [f"**{label}:**", "", text, ""]
+    return [f"**{label}:** {text}", ""]
+
+
 def _render_item(index: int, item: DigestItem) -> str:
     p, a = item.paper, item.assessment
     links = [f"[abstract]({p.abs_url})", f"[pdf]({p.pdf_url})"]
@@ -17,13 +27,13 @@ def _render_item(index: int, item: DigestItem) -> str:
         f"**Scores:** relevance {a.relevance}/10 · actionability {a.actionability}/10 · "
         f"impact-vs-effort {a.impact_vs_effort}/10",
         "",
-        f"**What it is:** {a.what_it_is}",
-        "",
-        f"**Why it matters to us:** {a.why_it_matters}",
-        "",
-        f"**How to try it:** {a.how_to_try}",
-        "",
     ]
+    if a.helps_with:
+        lines.append("**Helps with:** " + " · ".join(a.helps_with))
+        lines.append("")
+    lines += _section("What it is", a.what_it_is)
+    lines += _section("Why it matters to us", a.why_it_matters)
+    lines += _section("How to try it", a.how_to_try)
     if a.evidence:
         lines.append("**Why this was suggested:** " + "; ".join(a.evidence))
         lines.append("")

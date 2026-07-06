@@ -121,6 +121,8 @@ class PaperAssessment(BaseModel):
     what_it_is: str = ""
     why_it_matters: str = ""
     how_to_try: str = ""
+    # 2-5 short chips naming the specific profile item each paper advances
+    helps_with: list[str] = Field(default_factory=list)
     evidence: list[str] = Field(default_factory=list)
     code_url: Optional[str] = None
 
@@ -133,6 +135,7 @@ class DigestItem(BaseModel):
     paper: Paper
     assessment: PaperAssessment
     project_url: Optional[str] = None
+    helps_with: list[str] = Field(default_factory=list)  # mirrored from the assessment
 
 
 class Digest(BaseModel):

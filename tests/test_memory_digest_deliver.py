@@ -67,6 +67,77 @@ def test_render_digest_with_items(make_paper):
     assert "pain point: slow sampling" in md
 
 
+def test_render_helps_with_chips_after_scores(make_paper):
+    item = DigestItem(
+        paper=make_paper(title="Chunked Consistency"),
+        assessment=PaperAssessment(
+            include=True, relevance=9, actionability=8, impact_vs_effort=7,
+            helps_with=["IL training loop", "camera-shift robustness"],
+        ),
+    )
+    md = render_digest(_digest([item]))
+    assert "**Helps with:** IL training loop · camera-shift robustness" in md
+    # chips sit between the scores line and the what-it-is section
+    assert md.index("**Scores:**") < md.index("**Helps with:**") < md.index("**What it is:**")
+
+
+def test_render_omits_helps_with_when_empty(make_paper):
+    item = DigestItem(
+        paper=make_paper(),
+        assessment=PaperAssessment(
+            include=True, relevance=8, actionability=7, impact_vs_effort=6,
+        ),
+    )
+    md = render_digest(_digest([item]))
+    assert "**Helps with:**" not in md
+
+
+def test_render_bullet_fields_become_markdown_lists(make_paper):
+    item = DigestItem(
+        paper=make_paper(title="Bulleted"),
+        assessment=PaperAssessment(
+            include=True, relevance=9, actionability=8, impact_vs_effort=7,
+            what_it_is="Distills diffusion into one step.",
+            why_it_matters=(
+                "- Cuts the slow sampling pain point\n"
+                "- Roadmap points at sim-to-real next"
+            ),
+            how_to_try=(
+                "- Swap the sampler in policy/act_head.py\n"
+                "- Drops into PyTorch; ~1 day"
+            ),
+        ),
+    )
+    md = render_digest(_digest([item]))
+    # "- " model output renders as a real list under the bold label
+    assert (
+        "**Why it matters to us:**\n\n"
+        "- Cuts the slow sampling pain point\n"
+        "- Roadmap points at sim-to-real next"
+    ) in md
+    assert (
+        "**How to try it:**\n\n"
+        "- Swap the sampler in policy/act_head.py\n"
+        "- Drops into PyTorch; ~1 day"
+    ) in md
+    # prose stays inline after its label
+    assert "**What it is:** Distills diffusion into one step." in md
+
+
+def test_render_prose_fields_stay_inline(make_paper):
+    item = DigestItem(
+        paper=make_paper(title="Prose"),
+        assessment=PaperAssessment(
+            include=True, relevance=8, actionability=7, impact_vs_effort=6,
+            why_it_matters="Targets the slow sampling loop.",
+            how_to_try="Swap the loop in act_head.py.",
+        ),
+    )
+    md = render_digest(_digest([item]))
+    assert "**Why it matters to us:** Targets the slow sampling loop." in md
+    assert "**How to try it:** Swap the loop in act_head.py." in md
+
+
 def test_render_item_links_project_page_separately_from_code(make_paper):
     item = DigestItem(
         paper=make_paper(title="With Demo Site"),

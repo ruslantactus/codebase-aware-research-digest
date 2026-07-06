@@ -44,6 +44,41 @@ def test_assessment_total_score():
     assert a.total_score == 21
 
 
+def test_assessment_helps_with_defaults_empty():
+    a = PaperAssessment(include=True, relevance=8, actionability=7, impact_vs_effort=6)
+    assert a.helps_with == []
+
+
+def test_assessment_holds_helps_with_chips():
+    a = PaperAssessment(
+        include=True, relevance=8, actionability=7, impact_vs_effort=6,
+        helps_with=["IL training loop", "camera-shift robustness"],
+    )
+    assert a.helps_with == ["IL training loop", "camera-shift robustness"]
+
+
+def test_digest_item_carries_helps_with(make_paper):
+    chips = ["sim-to-real pipeline", "slow sampling"]
+    item = DigestItem(
+        paper=make_paper(),
+        assessment=PaperAssessment(
+            include=True, relevance=9, actionability=8, impact_vs_effort=7,
+            helps_with=chips,
+        ),
+        helps_with=chips,
+    )
+    assert item.helps_with == chips
+    assert item.assessment.helps_with == chips
+
+
+def test_digest_item_helps_with_defaults_empty(make_paper):
+    item = DigestItem(
+        paper=make_paper(),
+        assessment=PaperAssessment(include=True, relevance=9, actionability=8, impact_vs_effort=7),
+    )
+    assert item.helps_with == []
+
+
 def test_component_area_holds_status_and_needs():
     c = ComponentArea(name="safety", status="not-started", needs="collision avoidance guarantees")
     assert c.name == "safety"

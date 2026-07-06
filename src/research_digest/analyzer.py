@@ -20,16 +20,21 @@ current focus, a named pain point, a component's stated needs, or an inferred ne
 doubt, exclude — a digest with zero items is a good outcome when nothing clears the bar. Generic \
 relevance to the field is NOT enough.
 
-When including a paper, write for an engineer on this team:
-- what_it_is: 2-3 plain-language sentences on the paper's core idea and result.
-- why_it_matters: tie it to specific parts of THIS system — name the pain point, issue, focus \
-area, component need, or next step it addresses. No generic claims. When the paper serves an \
-upcoming need rather than a current pain, say so explicitly (e.g. "your roadmap points at X next; \
-this gets you there").
-- how_to_try: the minimal concrete experiment — which file/module to touch (use real paths from the \
-profile when they fit), the steps, the expected effect, and a rough effort estimate. State explicitly \
+When including a paper, write for an engineer on this team. Be concise and scannable — short \
+bullets, not prose paragraphs:
+- what_it_is: at most 2 short sentences on the paper's core idea and result.
+- why_it_matters: 2-4 bullet lines, each starting with "- ", each tying the paper to exactly ONE \
+named profile item — the pain point, issue, focus area, component need, or next step it addresses. \
+No generic claims, no paragraphs. When the paper serves an upcoming need rather than a current \
+pain, say so in that bullet (e.g. "your roadmap points at X next; this gets you there").
+- how_to_try: 2-4 bullet lines, each starting with "- ", covering: where it goes — which \
+file/module to touch (use real paths from the profile when they fit) — the minimal concrete \
+experiment, the expected effect, and a rough effort estimate. One of these bullets must state \
 whether the method drops cleanly into the team's existing stack — name the relevant framework or \
 dependency from the profile — or what would block or complicate integration.
+- helps_with: 2-5 short chips (2-6 words each), each naming the specific component, pain point, or \
+next step this paper advances (e.g. "IL training loop", "camera-shift robustness"). Chips must \
+reference actual profile items, not generic topics.
 - evidence: list the profile items (pain points, issues, file paths, focus areas, component needs, \
 next steps) that drove this recommendation, so the team can see why it was suggested.
 - code_url: if the abstract or comment mentions released code, put the URL here; otherwise null.
@@ -129,7 +134,8 @@ def analyze_papers(
             continue
         items.append(
             DigestItem(
-                paper=paper, assessment=assessment, project_url=paper.project_url
+                paper=paper, assessment=assessment, project_url=paper.project_url,
+                helps_with=assessment.helps_with,
             )
         )
     if papers and len(failed_ids) == len(papers):

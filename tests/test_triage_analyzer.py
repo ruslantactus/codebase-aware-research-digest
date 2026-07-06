@@ -204,6 +204,44 @@ def test_analysis_prompt_asks_for_stack_compatibility_judgment(
     assert "block or complicate integration" in system
 
 
+def test_analysis_system_prompt_pins_bullet_format(fake_backend_factory, make_paper):
+    backend = fake_backend_factory([_assessment()])
+    analyze_papers(
+        backend, model="m", profile=PROFILE, papers=[make_paper()], filter_cfg=FilterConfig()
+    )
+    system = backend.calls[0]["system"]
+    # concise, scannable output: short what_it_is, bulleted why/how
+    assert "at most 2 short sentences" in system
+    assert '2-4 bullet lines, each starting with "- "' in system
+    assert "exactly ONE" in system and "named profile item" in system
+    assert "not prose paragraphs" in system
+
+
+def test_analysis_system_prompt_pins_helps_with_chips(fake_backend_factory, make_paper):
+    backend = fake_backend_factory([_assessment()])
+    analyze_papers(
+        backend, model="m", profile=PROFILE, papers=[make_paper()], filter_cfg=FilterConfig()
+    )
+    system = backend.calls[0]["system"]
+    assert "helps_with: 2-5 short chips (2-6 words each)" in system
+    assert "component, pain point, or" in system
+    assert "reference actual profile items, not generic topics" in system
+
+
+def test_analyze_threads_helps_with_onto_digest_item(fake_backend_factory, make_paper):
+    papers = [make_paper("2507.00001"), make_paper("2507.00002")]
+    backend = fake_backend_factory([
+        _assessment(helps_with=["sim-to-real pipeline", "slow sampling"]),
+        _assessment(),  # model returned no chips
+    ])
+    items, _ = analyze_papers(
+        backend, model="m", profile=PROFILE, papers=papers, filter_cfg=FilterConfig()
+    )
+    by_id = {i.paper.arxiv_id: i.helps_with for i in items}
+    assert by_id["2507.00001"] == ["sim-to-real pipeline", "slow sampling"]
+    assert by_id["2507.00002"] == []
+
+
 def test_analysis_system_prompt_judges_against_roadmap(fake_backend_factory, make_paper):
     backend = fake_backend_factory([_assessment()])
     analyze_papers(
