@@ -29,6 +29,11 @@ dependency from the profile — or what would block or complicate integration.
 recommendation, so the team can see why it was suggested.
 - code_url: if the abstract or comment mentions released code, put the URL here; otherwise null.
 
+When the prompt lists papers the team has ADOPTED (in active use in the codebase), treat them as \
+lineage: if a candidate paper extends, improves on, or builds on an adopted paper, say so explicitly \
+in why_it_matters (e.g. "builds on <adopted title>, which you already use"), and weigh that \
+continuity in scoring where it is genuinely relevant — without inflating unrelated papers.
+
 Score honestly, 0-10 each: relevance (fit to current focus), actionability (is there a concrete \
 technique/code to adopt), impact_vs_effort (expected metric movement relative to integration cost).
 When excluding, set include=false, score honestly, and leave the text fields empty."""
@@ -54,10 +59,16 @@ def assess_paper(
     profile: ProjectProfile,
     paper: Paper,
     feedback: str = "",
+    adopted: list[str] | None = None,
 ) -> PaperAssessment:
     user = "The team's project state profile:\n\n" + profile.compact()
     if feedback:
         user += "\n\nTeam feedback on past recommendations:\n" + feedback
+    if adopted:
+        user += (
+            "\n\nPapers the team has ADOPTED (in active use in the codebase):\n"
+            + "\n".join(adopted)
+        )
     user += "\n\nPaper under review:\n\n" + _paper_block(paper)
     return backend.parse(
         model=model,
@@ -77,6 +88,7 @@ def analyze_papers(
     papers: list[Paper],
     filter_cfg: FilterConfig,
     feedback: str = "",
+    adopted: list[str] | None = None,
 ) -> tuple[list[DigestItem], set[str]]:
     """Deep-assess each paper.
 
@@ -90,12 +102,16 @@ def analyze_papers(
     for paper in papers:
         try:
             assessment = assess_paper(
-                backend, model=model, profile=profile, paper=paper, feedback=feedback
+                backend, model=model, profile=profile, paper=paper,
+                feedback=feedback, adopted=adopted,
             )
         except Exception as exc:
             failed_ids.add(paper.arxiv_id)
             log.warning("Skipping %s after analysis error: %s", paper.arxiv_id, exc)
             continue
+        # Source-verified code link (e.g. HF daily papers) beats the
+        # LLM-extracted one; keep the LLM extraction as the fallback.
+        assessment.code_url = paper.code_url or assessment.code_url
         if not assessment.include:
             log.info("Excluded %s (%s)", paper.arxiv_id, paper.title[:60])
             continue

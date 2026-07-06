@@ -52,6 +52,9 @@ def _seed(tmp_path, monkeypatch, make_paper):
 
 def test_full_run_writes_digest_and_memory(tmp_path, monkeypatch, fake_backend_factory, make_paper):
     cfg = _seed(tmp_path, monkeypatch, make_paper)
+    seeded = Memory.load(cfg.state_dir)
+    seeded.add_rating("2506.99999", "adopted", note="already shipped")
+    seeded.save()
     backend = fake_backend_factory(
         [
             TriageBatch(
@@ -75,6 +78,11 @@ def test_full_run_writes_digest_and_memory(tmp_path, monkeypatch, fake_backend_f
     assert mem.seen_count == 2
     assert mem.data["seen"]["2507.00001"]["included"] is True
     assert mem.data["seen"]["2507.00002"]["included"] is False
+    # Adopted papers flow from memory into the analysis prompt.
+    analysis_call = backend.calls[-1]
+    assert "Papers the team has ADOPTED (in active use in the codebase):" in analysis_call["user"]
+    assert "2506.99999" in analysis_call["user"]
+    assert "already shipped" in analysis_call["user"]
 
 
 def test_second_run_keeps_existing_digest(tmp_path, monkeypatch, fake_backend_factory, make_paper):

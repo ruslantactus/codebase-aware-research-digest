@@ -168,6 +168,59 @@ def test_analysis_prompt_asks_for_stack_compatibility_judgment(
     assert "block or complicate integration" in system
 
 
+def test_analysis_prompt_includes_adopted_block_when_present(fake_backend_factory, make_paper):
+    backend = fake_backend_factory([_assessment()])
+    adopted = ["- Consistency Policies (2506.11111) — merged into act_head"]
+    analyze_papers(
+        backend, model="m", profile=PROFILE, papers=[make_paper()],
+        filter_cfg=FilterConfig(), adopted=adopted,
+    )
+    user = backend.calls[0]["user"]
+    assert "Papers the team has ADOPTED (in active use in the codebase):" in user
+    assert "Consistency Policies (2506.11111) — merged into act_head" in user
+
+
+def test_analysis_prompt_omits_adopted_block_when_empty(fake_backend_factory, make_paper):
+    backend = fake_backend_factory([_assessment(), _assessment()])
+    analyze_papers(
+        backend, model="m", profile=PROFILE, papers=[make_paper()], filter_cfg=FilterConfig()
+    )
+    analyze_papers(
+        backend, model="m", profile=PROFILE, papers=[make_paper()],
+        filter_cfg=FilterConfig(), adopted=[],
+    )
+    assert "ADOPTED" not in backend.calls[0]["user"]  # default
+    assert "ADOPTED" not in backend.calls[1]["user"]  # explicit empty list
+
+
+def test_analysis_system_prompt_pins_adopted_lineage_instruction(fake_backend_factory, make_paper):
+    backend = fake_backend_factory([_assessment()])
+    analyze_papers(
+        backend, model="m", profile=PROFILE, papers=[make_paper()], filter_cfg=FilterConfig()
+    )
+    system = backend.calls[0]["system"]
+    assert "extends, improves on, or builds on an adopted paper" in system
+    assert "which you already use" in system
+    assert "without inflating unrelated papers" in system
+
+
+def test_analyze_prefers_source_verified_code_url(fake_backend_factory, make_paper):
+    papers = [
+        make_paper("2507.00001", code_url="https://github.com/source/verified"),
+        make_paper("2507.00002"),  # no source-verified link
+    ]
+    backend = fake_backend_factory([
+        _assessment(code_url="https://github.com/llm/guess"),
+        _assessment(code_url="https://github.com/llm/fallback"),
+    ])
+    items, _ = analyze_papers(
+        backend, model="m", profile=PROFILE, papers=papers, filter_cfg=FilterConfig()
+    )
+    by_id = {i.paper.arxiv_id: i.assessment.code_url for i in items}
+    assert by_id["2507.00001"] == "https://github.com/source/verified"  # source wins
+    assert by_id["2507.00002"] == "https://github.com/llm/fallback"     # LLM fallback
+
+
 def test_analyze_raises_when_every_paper_fails(fake_backend_factory, make_paper):
     papers = [make_paper("2507.00001"), make_paper("2507.00002")]
     backend = fake_backend_factory([RuntimeError("down"), RuntimeError("down")])

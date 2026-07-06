@@ -130,3 +130,15 @@ class Memory:
             note = f" — {r['note']}" if r.get("note") else ""
             lines.append(f"- [{label}] {title}{note}")
         return "\n".join(lines)
+
+    def adopted_papers(self) -> list[str]:
+        """Every paper ever rated 'adopted' — durable state, never windowed
+        like recent_feedback, because adoption stays true until revisited."""
+        lines = []
+        for r in self.data["ratings"]:
+            if r.get("rating") != "adopted":
+                continue
+            title = r.get("title") or r.get("arxiv_id", "")
+            note = f" — {r['note']}" if r.get("note") else ""
+            lines.append(f"- {title} ({r.get('arxiv_id', '')}){note}")
+        return lines

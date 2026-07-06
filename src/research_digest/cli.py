@@ -87,6 +87,10 @@ def cmd_history(args) -> int:
     if feedback:
         print("Recent feedback:")
         print(feedback)
+    adopted = memory.adopted_papers()
+    if adopted:
+        print("Adopted papers:")
+        print("\n".join(adopted))
     return 0
 
 
@@ -157,7 +161,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("rate", parents=[common],
                        help="record feedback on a recommended paper (phase 3)")
     p.add_argument("arxiv_id")
-    p.add_argument("rating", choices=["up", "down"])
+    p.add_argument("rating", choices=["up", "down", "adopted"],
+                   help='adopted = "we actually used this in our code"')
     p.add_argument("--note", default="", help="why it was/wasn't useful")
     p.set_defaults(func=cmd_rate)
 

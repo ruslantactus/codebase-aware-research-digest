@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
 import requests
 
 import research_digest.cli as cli
@@ -38,6 +39,23 @@ def test_rate_records_feedback(tmp_path, monkeypatch):
     assert mem.data["ratings"][0]["rating"] == "up"
 
 
+def test_rate_accepts_adopted(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config.yaml").write_text("project:\n  name: x\n")
+    assert cli.main(["rate", "2507.00001", "adopted", "--note", "shipped it"]) == 0
+    mem = Memory.load(".digest_state")
+    assert mem.data["ratings"][0]["rating"] == "adopted"
+    assert mem.data["ratings"][0]["note"] == "shipped it"
+
+
+def test_rate_rejects_unknown_verdict(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config.yaml").write_text("project:\n  name: x\n")
+    with pytest.raises(SystemExit):
+        cli.main(["rate", "2507.00001", "banana"])
+    assert "invalid choice" in capsys.readouterr().err
+
+
 def test_run_dispatches_to_pipeline(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "config.yaml").write_text("project:\n  name: x\n")
@@ -68,6 +86,19 @@ def test_history_lists_digests(tmp_path, monkeypatch, capsys):
     assert cli.main(["history"]) == 0
     out = capsys.readouterr().out
     assert "2026-07-05.md" in out
+    assert "Adopted papers:" not in out  # section absent when nothing adopted
+
+
+def test_history_shows_adopted_section(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config.yaml").write_text("project:\n  name: x\n")
+    assert cli.main(["rate", "2507.00001", "adopted", "--note", "in prod"]) == 0
+    capsys.readouterr()
+    assert cli.main(["history"]) == 0
+    out = capsys.readouterr().out
+    assert "Adopted papers:" in out
+    assert "2507.00001" in out
+    assert "in prod" in out
 
 
 def test_schedule_prints_cron_line(tmp_path, monkeypatch, capsys):

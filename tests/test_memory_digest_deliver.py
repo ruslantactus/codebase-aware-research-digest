@@ -1,3 +1,4 @@
+import json
 from datetime import date
 
 from research_digest.config import Config
@@ -111,6 +112,61 @@ def test_memory_merge_on_save_keeps_concurrent_writes(tmp_path, make_paper):
     assert ("2507.00002", "down") in ratings
     assert ("2507.00009", "up") in ratings
     assert len(ratings) == 2  # no duplicates from re-appending loaded ratings
+
+
+def test_recent_feedback_shows_adopted_label(tmp_path, make_paper):
+    mem = Memory.load(tmp_path)
+    mem.record_run(date(2026, 7, 5), [make_paper("2507.00001", title="Shipped Paper")], set())
+    mem.add_rating("2507.00001", "adopted", note="merged into act_head")
+    assert "[ADOPTED] Shipped Paper — merged into act_head" in mem.recent_feedback()
+
+
+def test_adopted_rating_survives_merge_on_save(tmp_path, make_paper):
+    run_mem = Memory.load(tmp_path)
+    run_mem.record_run(date(2026, 7, 5), [make_paper("2507.00001", title="Shipped")], set())
+    run_mem.add_rating("2507.00001", "adopted", note="in prod")
+
+    concurrent = Memory.load(tmp_path)  # loads the same (empty) file
+    concurrent.add_rating("2507.00002", "up", note="concurrent rate")
+    concurrent.save()  # lands on disk first
+
+    run_mem.save()  # must not wipe the concurrent rating, nor lose the adoption
+    final = Memory.load(tmp_path)
+    ratings = [(r["arxiv_id"], r["rating"]) for r in final.data["ratings"]]
+    assert ("2507.00001", "adopted") in ratings
+    assert ("2507.00002", "up") in ratings
+    assert final.adopted_papers() == ["- Shipped (2507.00001) — in prod"]
+
+
+def test_adopted_papers_is_all_time_and_note_optional(tmp_path, make_paper):
+    mem = Memory.load(tmp_path)
+    mem.record_run(date(2026, 7, 5), [make_paper("2507.00001", title="Old Adopt")], set())
+    mem.add_rating("2507.00001", "adopted")  # no note
+    for i in range(25):  # push the adoption out of the recent-feedback window
+        mem.add_rating(f"2507.1{i:04d}", "up")
+    assert "[ADOPTED]" not in mem.recent_feedback()  # windowed view moved on
+    assert mem.adopted_papers() == ["- Old Adopt (2507.00001)"]  # durable, no trailing note
+    assert Memory.load(tmp_path / "empty").adopted_papers() == []
+
+
+def test_legacy_ratings_file_without_adopted_still_loads(tmp_path):
+    (tmp_path / "memory.json").write_text(
+        json.dumps({
+            "seen": {},
+            "ratings": [
+                {"arxiv_id": "2507.00001", "rating": "up", "note": "",
+                 "title": "Old Up", "date": "2026-07-01T00:00:00+00:00"},
+                {"arxiv_id": "2507.00002", "rating": "down", "note": "meh",
+                 "title": "Old Down", "date": "2026-07-02T00:00:00+00:00"},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    mem = Memory.load(tmp_path)
+    fb = mem.recent_feedback()
+    assert "[UP] Old Up" in fb
+    assert "[DOWN] Old Down — meh" in fb
+    assert mem.adopted_papers() == []
 
 
 def test_add_rating_normalizes_version_suffix(tmp_path, make_paper):

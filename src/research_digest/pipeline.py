@@ -117,6 +117,7 @@ def run_pipeline(
     )
 
     feedback = memory.recent_feedback()
+    adopted = memory.adopted_papers()
 
     triaged = []
     scored_ids: set = set()
@@ -142,6 +143,7 @@ def run_pipeline(
             papers=[p for p, _ in triaged],
             filter_cfg=config.filter,
             feedback=feedback,
+            adopted=adopted,
         )
 
     digest = Digest(
