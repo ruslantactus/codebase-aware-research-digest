@@ -476,6 +476,14 @@ a { color: var(--accent-strong); }
 
 .run-result .result-msg { flex: 1 1 auto; min-width: 0; font-weight: 550; }
 
+/* per-run consumption line under the run result — calls + tokens lead */
+.run-usage-line {
+  font-size: 12.5px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+  margin: -6px 2px 14px;
+}
+
 .run-log-wrap { margin-bottom: 18px; }
 
 .run-log-wrap > summary {
@@ -1122,6 +1130,118 @@ details.collapsible li { font-size: 13.5px; color: var(--text-2); line-height: 1
   max-width: 100%;
 }
 
+/* ---------- Claude usage panel ---------- */
+
+.usage-card { margin-bottom: 18px; }
+
+.usage-body { margin-top: 16px; }
+
+.usage-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+  align-items: start;
+}
+
+.usage-block {
+  background: var(--surface-2);
+  border-radius: var(--radius-s);
+  padding: 14px 16px;
+  min-width: 0;
+}
+
+.usage-block-title,
+.usage-subhead {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin-bottom: 10px;
+}
+
+.usage-figures { display: flex; gap: 8px 20px; flex-wrap: wrap; }
+
+.usage-figure .stat-value {
+  font-size: 17px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* secondary API-equivalent cost — kept, but always subordinate to calls/tokens */
+.usage-cost {
+  display: block;
+  margin-top: 8px;
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.run-usage-line .usage-cost {
+  display: inline;
+  margin: 0 0 0 8px;
+}
+
+.usage-model-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 12px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-model-table th {
+  text-align: left;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+  padding: 0 10px 5px 0;
+  border-bottom: 1px solid var(--hairline);
+  white-space: nowrap;
+}
+
+.usage-model-table td {
+  padding: 5px 10px 5px 0;
+  border-bottom: 1px solid var(--hairline);
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.usage-model-table tr:last-child td { border-bottom: 0; }
+
+.usage-model-table th.usage-cost-col,
+.usage-model-table td.usage-cost-col {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.usage-model-table td.usage-name-col {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  max-width: 24ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.usage-projects { margin-top: 16px; }
+.usage-projects .usage-model-table { margin-top: 0; }
+
+/* backend caveat (no plan-percentage gauge; /usage in Claude Code is official) —
+   rendered as a visible callout, not fine print */
+.usage-note {
+  font-size: 12.5px;
+  color: var(--text-2);
+  line-height: 1.55;
+  margin-top: 14px;
+  padding: 9px 12px;
+  background: var(--surface-2);
+  border-radius: var(--radius-s);
+}
+
+.usage-empty { font-size: 13.5px; color: var(--muted); font-style: italic; }
+
 .memory-body { margin-top: 16px; }
 
 .memory-grid {
@@ -1222,6 +1342,29 @@ details.collapsible li { font-size: 13.5px; color: var(--text-2); line-height: 1
   margin-top: 20px;
 }
 
+/* ---------- consent modal ---------- */
+
+.consent-modal .consent-lead {
+  font-size: 14px;
+  color: var(--text-2);
+  line-height: 1.6;
+  margin-top: 10px;
+}
+
+.consent-modal .consent-points {
+  margin: 12px 0 0;
+  padding-left: 20px;
+}
+
+.consent-modal .consent-points li {
+  font-size: 13.5px;
+  color: var(--text-2);
+  line-height: 1.6;
+  margin-bottom: 6px;
+}
+
+.consent-modal .consent-points li::marker { color: var(--accent-strong); }
+
 /* ---------- toasts ---------- */
 
 .toasts {
@@ -1274,6 +1417,7 @@ details.collapsible li { font-size: 13.5px; color: var(--text-2); line-height: 1
   .container { padding: 22px 16px 70px; }
   .card { padding: 18px; }
   .memory-grid { grid-template-columns: 1fr; gap: 18px; }
+  .usage-grid { grid-template-columns: 1fr; }
 }
 
 /* narrow: the date rail collapses to an inline day header */

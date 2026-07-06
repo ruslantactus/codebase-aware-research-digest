@@ -77,11 +77,14 @@ function projectParam() {
   return name;
 }
 
-/** Every /api call is scoped to the active project (except /api/projects itself). */
+/** API paths that are global to the tool — never sent with ?project=. */
+const UNSCOPED_API = ['/api/projects', '/api/consent', '/api/usage'];
+
+/** Every /api call is scoped to the active project (except global endpoints). */
 function scopedPath(path) {
   const proj = projectParam();
   if (!proj) return path;
-  if (!path.startsWith('/api/') || path.startsWith('/api/projects')) return path;
+  if (!path.startsWith('/api/') || UNSCOPED_API.some((prefix) => path.startsWith(prefix))) return path;
   return path + (path.includes('?') ? '&' : '?') + 'project=' + encodeURIComponent(proj);
 }
 
@@ -307,6 +310,8 @@ const state = {
   activeProject: loadStoredProject(),
   menuOpen: false,
   modalOpen: false,
+  consentGranted: false, // session cache of GET /api/consent → granted: true
+  consentOpen: false,
 };
 
 function loadRatings() {
@@ -375,8 +380,9 @@ function onEnterView(name) {
     loadTimeline();
   } else if (name === 'profile' && !state.loaded.profile) {
     loadProfile();
-  } else if (name === 'settings' && !state.loaded.settings) {
-    loadSettings();
+  } else if (name === 'settings') {
+    if (!state.loaded.settings) loadSettings();
+    loadUsage(); // usage panel refreshes on every settings entry
   }
 }
 
@@ -504,6 +510,8 @@ function refreshAllViews() {
   state.digestsStale = false;
   const resultBox = $('#run-result');
   if (resultBox) resultBox.hidden = true;
+  const usageLine = $('#run-usage-line');
+  if (usageLine) usageLine.hidden = true;
   loadStatus();
   loadTimeline();
   if (state.view === 'profile') loadProfile();
@@ -600,6 +608,110 @@ async function submitNewProject() {
       startRun('run');
     },
   });
+}
+
+/* ======================================================================
+ * Consent — one-time approval to use the user's Claude subscription
+ * ==================================================================== */
+
+let consentPendingAction = null;
+let consentReturnFocus = null;
+
+/** True when the backend refused an action because consent is missing. */
+function isConsentError(err) {
+  if (!err || err.status !== 403) return false;
+  const detail = err.body && typeof err.body === 'object' && typeof err.body.error === 'string'
+    ? err.body.error
+    : String(err.message || '');
+  return /consent/i.test(detail);
+}
+
+/**
+ * Session-cached consent check. Returns true when the action may proceed.
+ * If the check itself fails (older backend / transient error) we proceed —
+ * the 403 consent-required handling on the action still guards the real call.
+ */
+async function haveConsent() {
+  if (state.consentGranted) return true;
+  let data;
+  try {
+    data = await api('/api/consent');
+  } catch (err) {
+    return true;
+  }
+  if (data && data.granted === true) {
+    state.consentGranted = true;
+    return true;
+  }
+  return false;
+}
+
+/** Open the consent dialog; `onAllow` runs after consent is recorded. */
+function openConsentDialog(onAllow) {
+  const backdrop = $('#consent-backdrop');
+  if (!backdrop) return;
+  consentPendingAction = typeof onAllow === 'function' ? onAllow : null;
+  const allow = $('#consent-allow');
+  const deny = $('#consent-deny');
+  if (allow) { allow.disabled = false; allow.textContent = 'Allow'; }
+  if (deny) deny.disabled = false;
+  backdrop.hidden = false;
+  state.consentOpen = true;
+  consentReturnFocus = document.activeElement || null;
+  if (allow && typeof allow.focus === 'function') allow.focus();
+}
+
+function closeConsentDialog() {
+  consentPendingAction = null;
+  const backdrop = $('#consent-backdrop');
+  if (backdrop) backdrop.hidden = true;
+  state.consentOpen = false;
+  if (consentReturnFocus && typeof consentReturnFocus.focus === 'function') consentReturnFocus.focus();
+  consentReturnFocus = null;
+}
+
+/** "Not now" / Esc / backdrop click — close the dialog, run nothing. */
+function denyConsent() {
+  const allow = $('#consent-allow');
+  if (allow && allow.disabled) return; // consent POST in flight
+  closeConsentDialog();
+}
+
+/** "Allow" — record consent, then resume the action that was blocked. */
+async function allowConsent() {
+  const allow = $('#consent-allow');
+  const deny = $('#consent-deny');
+  if (allow) { allow.disabled = true; allow.textContent = 'Allowing…'; }
+  if (deny) deny.disabled = true;
+  try {
+    await api('/api/consent', { method: 'POST' });
+  } catch (err) {
+    if (allow) { allow.disabled = false; allow.textContent = 'Allow'; }
+    if (deny) deny.disabled = false;
+    toast('Could not record consent: ' + err.message, 'error');
+    return;
+  }
+  state.consentGranted = true;
+  const action = consentPendingAction;
+  closeConsentDialog();
+  if (action) action();
+}
+
+/** Keep Tab cycling inside the consent dialog while it is open. */
+function trapConsentFocus(event) {
+  if (event.key !== 'Tab' || !state.consentOpen) return;
+  const fields = ['consent-deny', 'consent-allow'].map((id) => $('#' + id)).filter((n) => n && !n.disabled);
+  if (fields.length === 0) return;
+  const first = fields[0];
+  const last = fields[fields.length - 1];
+  const active = document.activeElement;
+  if (event.shiftKey && active === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && active === last) {
+    event.preventDefault();
+    first.focus();
+  }
 }
 
 /* ======================================================================
@@ -980,6 +1092,10 @@ async function startRun(kind) {
     if (state.view !== 'digest') showView('digest');
     return;
   }
+  if (!(await haveConsent())) {
+    openConsentDialog(() => startRun(kind));
+    return;
+  }
   const refreshEl = $('#run-refresh-profile');
   const refreshProfile = !!(refreshEl && refreshEl.checked);
   try {
@@ -989,7 +1105,11 @@ async function startRun(kind) {
       await api('/api/run', { json: { refresh_profile: refreshProfile } });
     }
   } catch (err) {
-    if (err.status === 409) {
+    if (isConsentError(err)) {
+      // race: consent was missing or revoked server-side after our check
+      state.consentGranted = false;
+      openConsentDialog(() => startRun(kind));
+    } else if (err.status === 409) {
       toast('A run is already in progress', 'error');
       beginPolling(kind); // attach to the run that is already going
     } else {
@@ -1008,6 +1128,8 @@ function beginPolling(kind) {
   setRunningUI(true);
   const result = $('#run-result');
   if (result) result.hidden = true;
+  const usageLine = $('#run-usage-line');
+  if (usageLine) usageLine.hidden = true;
   clearTimeout(pollTimer);
   pollFailures = 0;
   pollRunLog();
@@ -1033,7 +1155,7 @@ async function pollRunLog() {
   if (data && data.running) {
     pollTimer = setTimeout(pollRunLog, RUN_POLL_MS);
   } else {
-    finishRun(data ? data.result : null);
+    finishRun(data ? data.result : null, data ? data.usage : null);
   }
 }
 
@@ -1048,7 +1170,7 @@ function renderRunLog(lines) {
   if (atBottom) box.scrollTop = box.scrollHeight;
 }
 
-function finishRun(result) {
+function finishRun(result, usage) {
   const kind = state.runKind || 'run';
   state.runKind = null;
   setRunningUI(false);
@@ -1056,6 +1178,7 @@ function finishRun(result) {
   const text = typeof result === 'string' ? result.trim() : '';
   const isError = /\b(error|errored|fail|failed|failure|exception|traceback|aborted)\b/i.test(text);
   renderRunResult(kind, text, isError);
+  renderRunUsage(usage);
 
   loadStatus();
 
@@ -1067,6 +1190,7 @@ function finishRun(result) {
   } else {
     state.digestsStale = true;
   }
+  if (state.view === 'settings') loadUsage(); // reflect this run's consumption immediately
 
   if (isError) toast(kind === 'profile' ? 'Profile rebuild failed' : 'Run finished with an error', 'error');
   else toast(kind === 'profile' ? 'Profile rebuilt' : 'Digest run finished', 'success');
@@ -1080,6 +1204,28 @@ function renderRunResult(kind, text, isError) {
   const fallback = kind === 'profile' ? 'Profile rebuild complete.' : 'Run complete.';
   box.append(el('span', { class: 'result-msg' }, text || fallback));
   box.hidden = false;
+}
+
+/** Per-run consumption line under the run result — calls + tokens lead,
+ * API-equivalent cost is a demoted aside. Hidden for null AND all-zero
+ * usage (the backend sends all-zeros when the log exists but the run
+ * appended nothing). */
+function renderRunUsage(usage) {
+  const line = $('#run-usage-line');
+  if (!line) return;
+  const agg = usageAgg(usage);
+  if (!usage || typeof usage !== 'object'
+      || (agg.calls === 0 && agg.tokens === 0 && agg.cost === 0)) {
+    line.hidden = true;
+    line.replaceChildren();
+    return;
+  }
+  line.replaceChildren(
+    el('span', { class: 'run-usage-main' },
+      'This run: ' + agg.calls + (agg.calls === 1 ? ' call' : ' calls')
+      + ' · ' + fmtTokens(agg.tokens) + ' tokens'),
+    el('span', { class: 'usage-cost' }, fmtCost(agg.cost) + ' API-equivalent'));
+  line.hidden = false;
 }
 
 /* ======================================================================
@@ -1299,6 +1445,124 @@ function renderMemory(mem) {
       listOrEmpty(feedback, 'No feedback yet')));
 }
 
+/* ---------- Claude usage panel ---------- */
+
+/** Human token count: 950 → "950", 142000 → "142k", 2340000 → "2.3M". */
+function fmtTokens(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return '0';
+  const scaled = (v, suffix) =>
+    (v >= 100 ? String(Math.round(v)) : v.toFixed(1).replace(/\.0$/, '')) + suffix;
+  if (num < 1000) return String(Math.round(num));
+  if (num < 1000000) return scaled(num / 1000, 'k');
+  return scaled(num / 1000000, 'M');
+}
+
+/** API-equivalent cost estimate: 1.234 → "~$1.23". */
+function fmtCost(value) {
+  const num = Number(value);
+  return '~$' + (Number.isFinite(num) ? num : 0).toFixed(2);
+}
+
+/** Normalize an AGG object ({calls, input_tokens, output_tokens, cost_usd, by_model}). */
+function usageAgg(raw) {
+  const obj = raw && typeof raw === 'object' ? raw : {};
+  return {
+    calls: Number(obj.calls) || 0,
+    tokens: (Number(obj.input_tokens) || 0) + (Number(obj.output_tokens) || 0),
+    cost: Number(obj.cost_usd) || 0,
+    byModel: obj.by_model && typeof obj.by_model === 'object' ? obj.by_model : {},
+  };
+}
+
+async function loadUsage() {
+  const host = $('#usage-body');
+  if (!host) return;
+  let data;
+  try {
+    data = await api('/api/usage'); // global endpoint — deliberately never project-scoped
+  } catch (err) {
+    host.replaceChildren(el('p', { class: 'muted' }, 'Could not load usage: ' + err.message));
+    return;
+  }
+  host.replaceChildren(renderUsage(data || {}));
+}
+
+function renderUsage(data) {
+  const windowAgg = usageAgg(data.window);
+  const todayAgg = usageAgg(data.today);
+  const allAgg = usageAgg(data.all_time);
+  const note = present(data.note) ? String(data.note) : null;
+  const wrap = el('div', { class: 'usage-wrap' });
+
+  if (windowAgg.calls === 0 && todayAgg.calls === 0 && allAgg.calls === 0) {
+    wrap.append(el('p', { class: 'usage-empty' }, 'No subscription calls recorded yet.'));
+    if (note) wrap.append(el('p', { class: 'usage-note' }, note));
+    return wrap;
+  }
+
+  const hours = Number(data.window_hours);
+  const windowBlock = usageBlock(
+    'Current ' + (Number.isFinite(hours) && hours > 0 ? hours : 5) + 'h window', windowAgg);
+  const models = usageMiniTable('Model', windowAgg.byModel);
+  if (models) windowBlock.append(models);
+
+  wrap.append(el('div', { class: 'usage-grid' },
+    windowBlock,
+    usageBlock('Today', todayAgg),
+    usageBlock('All time', allAgg)));
+
+  const projects = data.by_project && typeof data.by_project === 'object' ? data.by_project : {};
+  if (Object.keys(projects).length > 1) {
+    const table = usageMiniTable('Project', projects);
+    if (table) {
+      table.classList.add('usage-project-table');
+      wrap.append(el('div', { class: 'usage-projects' },
+        el('h3', { class: 'usage-subhead' }, 'By project'),
+        table));
+    }
+  }
+
+  if (note) wrap.append(el('p', { class: 'usage-note' }, note));
+  return wrap;
+}
+
+/** One stat block: calls + tokens are the primary figures (the user pays by
+ * subscription, not tokens); the API-equivalent cost is a muted aside. */
+function usageBlock(title, agg) {
+  const figure = (value, label) => el('div', { class: 'stat usage-figure' },
+    el('span', { class: 'stat-value' }, value),
+    el('span', { class: 'stat-label' }, label));
+  return el('div', { class: 'usage-block' },
+    el('h3', { class: 'usage-block-title' }, title),
+    el('div', { class: 'usage-figures' },
+      figure(agg.calls.toLocaleString(), agg.calls === 1 ? 'call' : 'calls'),
+      figure(fmtTokens(agg.tokens), 'tokens')),
+    el('p', { class: 'usage-cost' }, fmtCost(agg.cost) + ' API-equivalent'));
+}
+
+/** Mini-table over {name: {calls, input_tokens, output_tokens, cost_usd}}.
+ * Sorted by tokens (not cost — dollar figures never lead); ~$ column demoted. */
+function usageMiniTable(nameHeader, entries) {
+  const names = Object.keys(entries || {});
+  if (names.length === 0) return null;
+  const rows = names
+    .map((name) => ({ name, agg: usageAgg(entries[name]) }))
+    .sort((a, b) => (b.agg.tokens - a.agg.tokens) || (b.agg.calls - a.agg.calls) || (b.agg.cost - a.agg.cost));
+  return el('table', { class: 'usage-model-table' },
+    el('thead', null, el('tr', null,
+      el('th', { class: 'usage-name-col' }, nameHeader),
+      el('th', null, 'Calls'),
+      el('th', null, 'Tokens'),
+      el('th', { class: 'usage-cost-col' }, '~$'))),
+    el('tbody', null, rows.map((row) =>
+      el('tr', null,
+        el('td', { class: 'usage-name-col' }, row.name),
+        el('td', null, row.agg.calls.toLocaleString()),
+        el('td', null, fmtTokens(row.agg.tokens)),
+        el('td', { class: 'usage-cost-col' }, fmtCost(row.agg.cost))))));
+}
+
 /* ======================================================================
  * Global events + init
  * ==================================================================== */
@@ -1315,7 +1579,8 @@ function onDocumentClick(event) {
 
 function onDocumentKeydown(event) {
   if (event.key === 'Escape') {
-    if (state.modalOpen) closeNewProjectModal();
+    if (state.consentOpen) denyConsent();
+    else if (state.modalOpen) closeNewProjectModal();
     else if (state.menuOpen) closeProjectMenu();
   }
 }
@@ -1343,6 +1608,13 @@ function init() {
     submitNewProject();
   });
   $('#np-cancel').addEventListener('click', closeNewProjectModal);
+
+  /* consent dialog */
+  const consentBackdrop = $('#consent-backdrop');
+  consentBackdrop.addEventListener('click', (e) => { if (e.target === consentBackdrop) denyConsent(); });
+  consentBackdrop.addEventListener('keydown', trapConsentFocus);
+  $('#consent-allow').addEventListener('click', allowConsent);
+  $('#consent-deny').addEventListener('click', denyConsent);
 
   updateBrand();
   showView(location.hash.slice(1) || 'digest');

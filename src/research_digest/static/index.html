@@ -68,6 +68,8 @@
 
       <div id="run-result" class="run-result" hidden></div>
 
+      <p id="run-usage-line" class="run-usage-line" hidden></p>
+
       <details id="run-log-wrap" class="run-log-wrap" hidden>
         <summary>Run log</summary>
         <div id="run-log" class="run-log" tabindex="0" aria-label="Run log">
@@ -99,6 +101,14 @@
         <div class="settings-actions">
           <button type="button" id="config-save" class="btn btn-primary">Save</button>
           <span id="config-error" class="inline-error" role="alert" hidden></span>
+        </div>
+      </div>
+
+      <div class="card usage-card">
+        <h2>Claude usage (this tool)</h2>
+        <p class="muted">Calls and tokens this tool has used through your Claude subscription.</p>
+        <div id="usage-body" class="usage-body">
+          <p class="muted">Loading…</p>
         </div>
       </div>
 
@@ -137,6 +147,23 @@
           <button type="submit" id="np-create" class="btn btn-primary">Create project</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- ============ Consent modal (Claude subscription) ============ -->
+  <div id="consent-backdrop" class="modal-backdrop" hidden>
+    <div class="modal consent-modal" role="dialog" aria-modal="true" aria-labelledby="consent-title">
+      <h2 id="consent-title">Use your Claude subscription?</h2>
+      <p class="consent-lead">Digest runs and profile rebuilds call Claude through your Claude Code login — no separate API key.</p>
+      <ul class="consent-points">
+        <li>Usage counts against your plan’s 5-hour window allowance.</li>
+        <li>You only need to allow this once.</li>
+        <li>Everything the tool consumes is metered in the Usage panel (Settings).</li>
+      </ul>
+      <div class="modal-actions">
+        <button type="button" id="consent-deny" class="btn btn-ghost">Not now</button>
+        <button type="button" id="consent-allow" class="btn btn-primary">Allow</button>
+      </div>
     </div>
   </div>
 
