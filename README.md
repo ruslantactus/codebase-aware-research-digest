@@ -109,10 +109,15 @@ are rejected with an error naming the key, so typos fail fast.
 `research-digest ui` starts a local server (127.0.0.1 only) and opens the
 browser — no terminal needed after that:
 
-- **Digest** — each recommendation as a card: scores, what-it-is /
-  why-it-matters / how-to-try, evidence, links, and 👍 / 👎 / ★ Adopted
-  rating buttons with notes. Past digests via the day picker.
-- **Run** — a Run-now button with a live log console.
+- **Digest** — one continuous timeline: dates on the left (Today /
+  Yesterday / older) with each day's recommendations as concise cards —
+  "Helps with" chips naming the component or pain point a paper advances,
+  score meters, bulleted why-it-matters / how-to-try, evidence, links, and
+  👍 / 👎 / ★ Adopted rating buttons. The "Run today's digest" button and
+  its live log live at the top of this page.
+- **Projects** — the project name (top-left) is a dropdown: switch between
+  projects or create a new one (name, repos, categories) without touching
+  the terminal; each project keeps its own profile, memory, and timeline.
 - **Profile** — the inferred mission, progress, component pillars with
   status chips, and next steps, with a rebuild button.
 - **Settings** — edit the config with validation (bad YAML is rejected with

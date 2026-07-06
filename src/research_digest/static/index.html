@@ -14,59 +14,50 @@
 
   <header class="topbar">
     <div class="topbar-inner">
-      <div class="brand">
-        <span class="brand-mark" aria-hidden="true"></span>
-        <span class="brand-text">
-          <span id="project-name" class="brand-name">Research Digest</span>
-          <span class="brand-sub">daily research digest</span>
-        </span>
+
+      <div class="brand-wrap">
+        <button type="button" id="project-menu-btn" class="brand-btn" aria-haspopup="menu" aria-expanded="false" aria-label="Switch project">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span class="brand-text">
+            <span id="project-name" class="brand-name">Research Digest</span>
+            <span class="brand-sub">daily research digest</span>
+          </span>
+          <span class="brand-caret" aria-hidden="true"></span>
+        </button>
+        <div id="project-menu" class="project-menu" role="menu" aria-label="Projects" hidden></div>
       </div>
 
       <nav class="tabs" role="tablist" aria-label="Views">
         <button type="button" class="tab" data-view="digest" role="tab" aria-selected="false">Digest</button>
-        <button type="button" class="tab" data-view="run" role="tab" aria-selected="false">Run</button>
         <button type="button" class="tab" data-view="profile" role="tab" aria-selected="false">Profile</button>
         <button type="button" class="tab" data-view="settings" role="tab" aria-selected="false">Settings</button>
       </nav>
 
       <div class="topbar-actions">
-        <span id="topbar-spinner" class="spinner" hidden aria-label="Pipeline running"></span>
-        <button type="button" id="topbar-run" class="btn btn-primary btn-small">Run</button>
+        <span id="topbar-status" class="topbar-status" hidden>
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="topbar-status-text">running…</span>
+        </span>
       </div>
     </div>
   </header>
 
   <main class="container">
 
-    <!-- ============ Digest ============ -->
+    <!-- ============ Digest timeline ============ -->
     <section id="view-digest" class="view" hidden>
-      <div class="view-head">
-        <h1 class="view-title">Digest</h1>
-        <div id="digest-picker" class="digest-picker" hidden>
-          <label class="picker-label" for="digest-select">Day</label>
-          <select id="digest-select" aria-label="Choose a digest"></select>
-        </div>
-      </div>
-      <div id="digest-body" class="digest-body" aria-live="polite"></div>
-    </section>
 
-    <!-- ============ Run ============ -->
-    <section id="view-run" class="view" hidden>
-      <div class="view-head">
-        <h1 class="view-title">Run</h1>
-      </div>
-
-      <div class="card run-panel">
-        <div class="run-panel-copy">
-          <h2>Run the pipeline</h2>
-          <p class="muted">Scan today's papers, triage them against your project profile, and write an annotated digest. Typically takes a few minutes.</p>
+      <div class="card timeline-head">
+        <div class="timeline-head-copy">
+          <h1 class="view-title">Digest</h1>
+          <p id="last-run-line" class="muted last-run-line"></p>
         </div>
-        <div class="run-panel-actions">
+        <div class="timeline-head-actions">
           <label class="checkbox">
             <input type="checkbox" id="run-refresh-profile">
             <span>Refresh profile first</span>
           </label>
-          <button type="button" id="run-now" class="btn btn-primary btn-big">Run now</button>
+          <button type="button" id="run-today" class="btn btn-primary">Run today’s digest</button>
         </div>
       </div>
 
@@ -77,9 +68,14 @@
 
       <div id="run-result" class="run-result" hidden></div>
 
-      <div id="run-log" class="run-log" hidden tabindex="0" aria-label="Run log">
-        <pre id="run-log-lines"></pre>
-      </div>
+      <details id="run-log-wrap" class="run-log-wrap" hidden>
+        <summary>Run log</summary>
+        <div id="run-log" class="run-log" tabindex="0" aria-label="Run log">
+          <pre id="run-log-lines"></pre>
+        </div>
+      </details>
+
+      <div id="timeline" class="timeline" aria-live="polite"></div>
     </section>
 
     <!-- ============ Profile ============ -->
@@ -116,6 +112,33 @@
     </section>
 
   </main>
+
+  <!-- ============ New project modal ============ -->
+  <div id="modal-backdrop" class="modal-backdrop" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="new-project-title">
+      <h2 id="new-project-title">New project</h2>
+      <form id="new-project-form" novalidate>
+        <label class="field-label" for="np-name">Name</label>
+        <input id="np-name" type="text" maxlength="120" autocomplete="off" spellcheck="false">
+
+        <label class="field-label" for="np-desc">Description</label>
+        <textarea id="np-desc" rows="3" placeholder="What is this project about?"></textarea>
+
+        <label class="field-label" for="np-repos">Repos <span class="field-hint">one per line</span></label>
+        <textarea id="np-repos" rows="3" spellcheck="false" placeholder="~/code/my-repo&#10;github.com/me/other-repo"></textarea>
+
+        <label class="field-label" for="np-cats">arXiv categories <span class="field-hint">comma-separated</span></label>
+        <input id="np-cats" type="text" value="cs.LG" spellcheck="false" autocomplete="off">
+
+        <p id="np-error" class="inline-error" role="alert" hidden></p>
+
+        <div class="modal-actions">
+          <button type="button" id="np-cancel" class="btn btn-ghost">Cancel</button>
+          <button type="submit" id="np-create" class="btn btn-primary">Create project</button>
+        </div>
+      </form>
+    </div>
+  </div>
 
   <div id="toasts" class="toasts" aria-live="polite"></div>
 

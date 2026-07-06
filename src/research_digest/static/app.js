@@ -1,8 +1,9 @@
 /* Research Digest — local web UI (vanilla JS, no build step).
  *
  * All API-derived text is inserted via textContent / createTextNode.
- * The single exception is the backend-rendered `html` field of a digest,
- * which is trusted and rendered into a styled article container.
+ * The single exception is the backend-rendered `legacy_html` field of a
+ * timeline day, which is trusted and rendered into a styled article container.
+ * External hrefs are only emitted after http(s) sanitization (httpUrl).
  */
 'use strict';
 
@@ -68,6 +69,22 @@ class ApiError extends Error {
   }
 }
 
+/** Project to send as ?project= — null when the default project is active. */
+function projectParam() {
+  const name = state.activeProject;
+  if (!name) return null;
+  if (state.activeDefault && name === state.activeDefault) return null;
+  return name;
+}
+
+/** Every /api call is scoped to the active project (except /api/projects itself). */
+function scopedPath(path) {
+  const proj = projectParam();
+  if (!proj) return path;
+  if (!path.startsWith('/api/') || path.startsWith('/api/projects')) return path;
+  return path + (path.includes('?') ? '&' : '?') + 'project=' + encodeURIComponent(proj);
+}
+
 async function api(path, options) {
   const opts = Object.assign({}, options);
   if (opts.json !== undefined) {
@@ -78,7 +95,7 @@ async function api(path, options) {
   }
   let res;
   try {
-    res = await fetch(path, opts);
+    res = await fetch(scopedPath(path), opts);
   } catch (err) {
     throw new ApiError('Network error — is the digest server running?', 0, null);
   }
@@ -102,18 +119,33 @@ async function api(path, options) {
   return body;
 }
 
-function toast(message, kind, ms) {
+/**
+ * toast(message, kind, ms, action?)
+ * action: { label, onClick } renders a small button inside the toast.
+ */
+function toast(message, kind, ms, action) {
   const host = $('#toasts');
   if (!host) return;
-  const node = el('div', { class: 'toast toast-' + (kind || 'info'), role: 'status' }, message);
-  host.append(node);
-  requestAnimationFrame(() => node.classList.add('show'));
+  const node = el('div', { class: 'toast toast-' + (kind || 'info'), role: 'status' },
+    el('span', { class: 'toast-msg' }, message));
   const dismiss = () => {
     node.classList.remove('show');
     setTimeout(() => node.remove(), 250);
   };
-  node.addEventListener('click', dismiss);
-  setTimeout(dismiss, ms || 4200);
+  if (action && action.label) {
+    node.classList.add('toast-with-action');
+    const btn = el('button', { class: 'btn btn-primary btn-small toast-action', type: 'button' }, action.label);
+    btn.addEventListener('click', () => {
+      dismiss();
+      try { if (typeof action.onClick === 'function') action.onClick(); } catch (err) { /* toast action must not crash the app */ }
+    });
+    node.append(btn);
+  } else {
+    node.addEventListener('click', dismiss);
+  }
+  host.append(node);
+  requestAnimationFrame(() => node.classList.add('show'));
+  setTimeout(dismiss, ms || (action ? 10000 : 4200));
 }
 
 /* ======================================================================
@@ -180,6 +212,34 @@ function prose(text) {
   return wrap;
 }
 
+/**
+ * Bullet-aware renderer: consecutive "- " lines become a real <ul>,
+ * other non-empty lines become paragraphs. Falls back to prose() when
+ * the text has no bullet lines at all.
+ */
+function bullets(text) {
+  const lines = String(text).split('\n');
+  if (!lines.some((l) => /^\s*-\s+\S/.test(l))) return prose(text);
+  const wrap = el('div', { class: 'prose' });
+  let list = null;
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) { list = null; continue; }
+    const m = /^-\s+(.*)$/.exec(line);
+    if (m) {
+      if (!list) {
+        list = el('ul', { class: 'bullet-list' });
+        wrap.append(list);
+      }
+      list.append(el('li', null, m[1]));
+    } else {
+      list = null;
+      wrap.append(el('p', null, line));
+    }
+  }
+  return wrap;
+}
+
 function fmtDate(value, dateOnly) {
   if (!present(value)) return '';
   const str = String(value);
@@ -191,21 +251,62 @@ function fmtDate(value, dateOnly) {
     : d.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 }
 
+/* ---------- day labels (browser-local) ---------- */
+
+function parseDay(dateStr) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(dateStr || ''));
+  if (!m) return null;
+  return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+}
+
+function daysAgo(dateStr) {
+  const d = parseDay(dateStr);
+  if (!d) return null;
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  return Math.round((today.getTime() - d.getTime()) / 86400000); // round absorbs DST hour shifts
+}
+
+function dayLabel(dateStr) {
+  const diff = daysAgo(dateStr);
+  if (diff === null) return String(dateStr || 'Unknown day');
+  if (diff === 0) return 'Today';
+  if (diff === 1) return 'Yesterday';
+  const d = parseDay(dateStr);
+  return d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+}
+
+function daySubdate(dateStr) {
+  const d = parseDay(dateStr);
+  if (!d) return '';
+  const diff = daysAgo(dateStr);
+  if (diff === 0 || diff === 1) {
+    return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  }
+  const now = new Date();
+  return d.getFullYear() !== now.getFullYear() ? String(d.getFullYear()) : '';
+}
+
 /* ======================================================================
  * State
  * ==================================================================== */
 
-const VIEWS = ['digest', 'run', 'profile', 'settings'];
+const VIEWS = ['digest', 'profile', 'settings'];
 
 const state = {
   status: null,
-  digests: [],
-  currentDigestName: null,
+  view: null,
+  timelineDays: [],
   digestsStale: false,
   running: false,
   runKind: null, // 'run' | 'profile'
   loaded: { profile: false, settings: false },
   ratings: loadRatings(),
+  projects: [],
+  activeDefault: null,
+  activeProject: loadStoredProject(),
+  menuOpen: false,
+  modalOpen: false,
 };
 
 function loadRatings() {
@@ -225,12 +326,36 @@ function saveRating(arxivId, entry) {
   } catch (err) { /* private mode etc. — in-memory state still works */ }
 }
 
+function loadStoredProject() {
+  try {
+    const raw = localStorage.getItem('rd-project');
+    return raw && raw.trim() ? raw : null;
+  } catch (err) {
+    return null;
+  }
+}
+
+function storeProject(name) {
+  try {
+    if (name) localStorage.setItem('rd-project', name);
+    else localStorage.removeItem('rd-project');
+  } catch (err) { /* private mode etc. */ }
+}
+
+/** Display name of the active project. */
+function activeName() {
+  return state.activeProject
+    || state.activeDefault
+    || (state.status && present(state.status.project) ? String(state.status.project) : null);
+}
+
 /* ======================================================================
  * Navigation
  * ==================================================================== */
 
 function showView(name) {
   if (!VIEWS.includes(name)) name = 'digest';
+  state.view = name;
   for (const view of VIEWS) {
     const section = $('#view-' + view);
     if (section) section.hidden = view !== name;
@@ -247,7 +372,7 @@ function showView(name) {
 function onEnterView(name) {
   if (name === 'digest' && state.digestsStale) {
     state.digestsStale = false;
-    loadDigests(true);
+    loadTimeline();
   } else if (name === 'profile' && !state.loaded.profile) {
     loadProfile();
   } else if (name === 'settings' && !state.loaded.settings) {
@@ -259,16 +384,20 @@ function onEnterView(name) {
  * Status (top bar)
  * ==================================================================== */
 
+function updateBrand() {
+  const name = activeName() || 'Research Digest';
+  const nameEl = $('#project-name');
+  if (nameEl) nameEl.textContent = name;
+  document.title = name + ' — Research Digest';
+}
+
 async function loadStatus() {
   try {
     const status = await api('/api/status');
     state.status = status;
-    const project = status && present(status.project) ? String(status.project) : 'Research Digest';
-    const nameEl = $('#project-name');
-    if (nameEl) nameEl.textContent = project;
-    document.title = project + ' — Research Digest';
+    updateBrand();
     if (status && status.running && !state.running) {
-      beginPolling(state.runKind || 'run');
+      beginPolling(state.runKind || 'run'); // attach to an already-running pipeline
     }
   } catch (err) {
     toast('Could not reach the server: ' + err.message, 'error');
@@ -276,163 +405,309 @@ async function loadStatus() {
 }
 
 /* ======================================================================
- * Digest view
+ * Projects (top-left dropdown + new-project modal)
  * ==================================================================== */
 
-function digestOptionLabel(entry) {
-  const parts = [present(entry.date) ? String(entry.date) : String(entry.name || 'digest')];
-  const kept = Number(entry.kept);
-  const scanned = Number(entry.scanned);
-  if (Number.isFinite(kept) && Number.isFinite(scanned)) parts.push(kept + ' kept / ' + scanned + ' scanned');
-  else if (Number.isFinite(kept)) parts.push(kept + ' kept');
-  return parts.join('  ·  ');
+async function loadProjects() {
+  let data;
+  try {
+    data = await api('/api/projects');
+  } catch (err) {
+    return; // dropdown falls back to whatever /api/status said
+  }
+  state.activeDefault = data && present(data.active_default) ? String(data.active_default) : null;
+  state.projects = (data && Array.isArray(data.projects) ? data.projects : [])
+    .filter((p) => p && present(p.name))
+    .map((p) => ({ name: String(p.name) }));
+  if (state.activeProject && !state.projects.some((p) => p.name === state.activeProject)) {
+    // stored project no longer exists on disk
+    state.activeProject = null;
+    storeProject(null);
+    toast('Saved project no longer exists — switched back to the default project', 'info');
+    refreshAllViews();
+  }
+  updateBrand();
+  if (state.menuOpen) renderProjectMenu();
 }
 
-async function loadDigests(selectNewest) {
-  const body = $('#digest-body');
-  const picker = $('#digest-picker');
-  const select = $('#digest-select');
+function renderProjectMenu() {
+  const menu = $('#project-menu');
+  if (!menu) return;
+  menu.replaceChildren();
+  const active = activeName();
+  if (state.projects.length === 0) {
+    menu.append(el('div', { class: 'menu-empty' }, 'No projects found'));
+  }
+  for (const project of state.projects) {
+    const isActive = project.name === active;
+    const item = el('button', {
+      type: 'button',
+      class: 'menu-item' + (isActive ? ' active' : ''),
+      role: 'menuitemradio',
+      'aria-checked': isActive ? 'true' : 'false',
+    },
+      el('span', { class: 'menu-check', 'aria-hidden': 'true' }, isActive ? '✓' : ''),
+      el('span', { class: 'menu-item-name' }, project.name));
+    item.addEventListener('click', () => {
+      closeProjectMenu();
+      switchProject(project.name);
+    });
+    menu.append(item);
+  }
+  menu.append(el('div', { class: 'menu-divider', 'aria-hidden': 'true' }));
+  const add = el('button', { type: 'button', class: 'menu-item menu-new', role: 'menuitem' },
+    el('span', { class: 'menu-check', 'aria-hidden': 'true' }, '+'),
+    el('span', { class: 'menu-item-name' }, 'New project…'));
+  add.addEventListener('click', () => {
+    closeProjectMenu();
+    openNewProjectModal();
+  });
+  menu.append(add);
+}
+
+function toggleProjectMenu() {
+  if (state.menuOpen) closeProjectMenu();
+  else openProjectMenu();
+}
+
+function openProjectMenu() {
+  state.menuOpen = true;
+  renderProjectMenu();
+  const menu = $('#project-menu');
+  if (menu) menu.hidden = false;
+  const btn = $('#project-menu-btn');
+  if (btn) btn.setAttribute('aria-expanded', 'true');
+  loadProjects(); // refresh the list in the background; re-renders if still open
+}
+
+function closeProjectMenu() {
+  state.menuOpen = false;
+  const menu = $('#project-menu');
+  if (menu) menu.hidden = true;
+  const btn = $('#project-menu-btn');
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+}
+
+function switchProject(name) {
+  if (!present(name) || name === activeName()) return;
+  state.activeProject = String(name);
+  storeProject(state.activeProject);
+  updateBrand();
+  refreshAllViews();
+  toast('Switched to ' + state.activeProject, 'info', 2600);
+}
+
+/** Re-fetch everything for the (newly) active project. */
+function refreshAllViews() {
+  state.loaded.profile = false;
+  state.loaded.settings = false;
+  state.digestsStale = false;
+  const resultBox = $('#run-result');
+  if (resultBox) resultBox.hidden = true;
+  loadStatus();
+  loadTimeline();
+  if (state.view === 'profile') loadProfile();
+  if (state.view === 'settings') loadSettings();
+}
+
+/* ---------- new-project modal ---------- */
+
+let modalReturnFocus = null;
+
+const MODAL_FIELD_IDS = ['np-name', 'np-desc', 'np-repos', 'np-cats', 'np-cancel', 'np-create'];
+
+function openNewProjectModal() {
+  const backdrop = $('#modal-backdrop');
+  if (!backdrop) return;
+  $('#np-name').value = '';
+  $('#np-desc').value = '';
+  $('#np-repos').value = '';
+  $('#np-cats').value = 'cs.LG';
+  const errEl = $('#np-error');
+  errEl.hidden = true;
+  errEl.textContent = '';
+  const create = $('#np-create');
+  create.disabled = false;
+  create.textContent = 'Create project';
+  backdrop.hidden = false;
+  state.modalOpen = true;
+  modalReturnFocus = document.activeElement || null;
+  const name = $('#np-name');
+  if (name && typeof name.focus === 'function') name.focus();
+}
+
+function closeNewProjectModal() {
+  const backdrop = $('#modal-backdrop');
+  if (backdrop) backdrop.hidden = true;
+  state.modalOpen = false;
+  if (modalReturnFocus && typeof modalReturnFocus.focus === 'function') modalReturnFocus.focus();
+  modalReturnFocus = null;
+}
+
+/** Keep Tab cycling inside the modal while it is open. */
+function trapModalFocus(event) {
+  if (event.key !== 'Tab' || !state.modalOpen) return;
+  const fields = MODAL_FIELD_IDS.map((id) => $('#' + id)).filter((n) => n && !n.disabled);
+  if (fields.length === 0) return;
+  const first = fields[0];
+  const last = fields[fields.length - 1];
+  const active = document.activeElement;
+  if (event.shiftKey && active === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && active === last) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
+async function submitNewProject() {
+  const errEl = $('#np-error');
+  errEl.hidden = true;
+  errEl.textContent = '';
+  const name = $('#np-name').value.trim();
+  if (!name) {
+    errEl.textContent = 'A project name is required.';
+    errEl.hidden = false;
+    return;
+  }
+  const description = $('#np-desc').value.trim();
+  const repos = $('#np-repos').value.split('\n').map((s) => s.trim()).filter(Boolean);
+  let categories = $('#np-cats').value.split(',').map((s) => s.trim()).filter(Boolean);
+  if (categories.length === 0) categories = ['cs.LG'];
+
+  const create = $('#np-create');
+  create.disabled = true;
+  create.textContent = 'Creating…';
+  let res;
   try {
-    const list = await api('/api/digests');
-    state.digests = Array.isArray(list) ? list : [];
+    res = await api('/api/projects', { json: { name, description, repos, categories } });
   } catch (err) {
-    body.replaceChildren(errorCard('Could not load digests', err.message));
+    errEl.textContent = err.message;
+    errEl.hidden = false;
+    create.disabled = false;
+    create.textContent = 'Create project';
     return;
   }
+  closeNewProjectModal();
+  await loadProjects();
+  const finalName = res && present(res.name) ? String(res.name) : name;
+  switchProject(finalName);
+  toast('Project created — run it now?', 'success', 12000, {
+    label: 'Run now',
+    onClick: () => {
+      showView('digest');
+      startRun('run');
+    },
+  });
+}
 
-  select.replaceChildren();
-  if (state.digests.length === 0) {
-    picker.hidden = true;
-    body.replaceChildren(noDigestsCard());
+/* ======================================================================
+ * Digest timeline
+ * ==================================================================== */
+
+async function loadTimeline() {
+  const host = $('#timeline');
+  if (!host) return;
+  host.replaceChildren(loadingBlock('Loading digest timeline…'));
+  let data;
+  try {
+    data = await api('/api/timeline');
+  } catch (err) {
+    host.replaceChildren(errorCard('Could not load the timeline', err.message));
+    updateLastRunLine(null);
     return;
   }
+  const days = data && Array.isArray(data.days) ? data.days : [];
+  state.timelineDays = days;
+  renderTimeline(days);
+  updateLastRunLine(days);
+}
 
-  for (const entry of state.digests) {
-    select.append(el('option', { value: String(entry.name) }, digestOptionLabel(entry)));
+function renderTimeline(days) {
+  const host = $('#timeline');
+  host.replaceChildren();
+  if (days.length === 0) {
+    host.append(noDigestsCard());
+    return;
   }
-  picker.hidden = false;
+  for (const day of days) {
+    if (!day || typeof day !== 'object') continue;
+    host.append(dayGroup(day));
+  }
+}
 
-  const keepCurrent = !selectNewest
-    && state.currentDigestName
-    && state.digests.some((d) => String(d.name) === state.currentDigestName);
-  const target = keepCurrent ? state.currentDigestName : String(state.digests[0].name);
-  select.value = target;
-  await loadDigest(target);
+function updateLastRunLine(days) {
+  const line = $('#last-run-line');
+  if (!line) return;
+  if (!days) { line.textContent = ''; return; }
+  if (days.length === 0) {
+    line.textContent = 'No digests yet — run your first one.';
+    return;
+  }
+  const newest = days[0] || {};
+  const kept = Number(newest.kept);
+  const parts = ['Last digest: ' + dayLabel(newest.date)];
+  if (Number.isFinite(kept)) parts.push(kept === 1 ? '1 paper kept' : kept + ' papers kept');
+  line.textContent = parts.join(' · ');
 }
 
 function noDigestsCard() {
   const card = el('div', { class: 'card empty-state' },
     el('span', { class: 'empty-icon' }, svgIcon(ICON_CHECK)),
     el('h3', null, 'No digests yet'),
-    el('p', null, 'Run the pipeline to scan today’s papers and build your first digest.'),
-    el('p', null, ''));
-  const btn = el('button', { class: 'btn btn-primary', type: 'button' }, 'Go to Run');
-  btn.addEventListener('click', () => showView('run'));
+    el('p', null, 'Run the pipeline to scan today’s papers and start your timeline.'));
+  const btn = el('button', { class: 'btn btn-primary', type: 'button' }, 'Run today’s digest');
+  btn.addEventListener('click', () => startRun('run'));
   card.append(el('div', { style: 'margin-top:14px' }, btn));
   return card;
 }
 
-async function loadDigest(name) {
-  state.currentDigestName = name;
-  const body = $('#digest-body');
-  body.replaceChildren(loadingBlock('Loading digest…'));
-  let data;
-  try {
-    data = await api('/api/digest/' + encodeURIComponent(name));
-  } catch (err) {
-    body.replaceChildren(errorCard('Could not load this digest', err.message));
-    return;
-  }
-  renderDigest(data || {});
-}
+function dayGroup(day) {
+  const date = present(day.date) ? String(day.date) : '';
+  const rail = el('div', { class: 'day-rail' },
+    el('div', { class: 'day-rail-inner' },
+      el('span', { class: 'day-dot', 'aria-hidden': 'true' }),
+      el('div', { class: 'day-label' }, dayLabel(date)),
+      present(daySubdate(date)) ? el('div', { class: 'day-date' }, daySubdate(date)) : null,
+      dayMeta(day)));
 
-function renderDigest(data) {
-  const body = $('#digest-body');
-  body.replaceChildren();
-
-  const digest = data && typeof data.digest === 'object' ? data.digest : null;
-  const items = digest && Array.isArray(digest.items) ? digest.items : null;
-  const html = typeof data.html === 'string' && data.html.trim() ? data.html : null;
-
-  if (digest) body.append(digestSummary(data, digest, items));
-
-  if (items && items.length > 0) {
-    for (const item of items) body.append(paperCard(item));
-  } else if (digest && items) {
-    body.append(emptyDigestCard(digest)); // explicit empty items: nothing cleared the bar
-  } else if (html) {
+  const cards = el('div', { class: 'day-cards' });
+  const items = Array.isArray(day.items) ? day.items : [];
+  const legacy = typeof day.legacy_html === 'string' && day.legacy_html.trim() ? day.legacy_html : null;
+  if (items.length > 0) {
+    for (const item of items) cards.append(paperCard(item)); // in-day order preserved
+  } else if (legacy) {
     const article = el('article', { class: 'card legacy-article' });
-    article.innerHTML = html; // trusted: rendered by the backend
-    body.append(article);
-  } else if (digest) {
-    body.append(emptyDigestCard(digest));
+    article.innerHTML = legacy; // trusted: rendered by the backend
+    cards.append(article);
   } else {
-    body.append(errorCard('Nothing to show', 'This digest has no structured data and no rendered HTML.'));
+    cards.append(emptyDayRow(day));
   }
+  return el('section', { class: 'day-group' }, rail, cards);
 }
 
-function digestSummary(data, digest, items) {
-  const listEntry = state.digests.find((d) => String(d.name) === String(data.name)) || {};
-  const scanned = pick(digest, ['papers_scanned', 'scanned']);
-  const triaged = pick(digest, ['papers_triaged', 'triaged']);
-  const kept = items ? items.length : pick(listEntry, ['kept']);
-
-  const stats = el('div', { class: 'digest-stats' });
-  const addStat = (value, label) => {
-    if (!present(value) && value !== 0) return;
-    stats.append(el('div', { class: 'stat' },
-      el('span', { class: 'stat-value' }, String(value)),
-      el('span', { class: 'stat-label' }, label)));
-  };
-  addStat(scanned, 'scanned');
-  addStat(triaged, 'triaged');
-  addStat(kept, 'kept');
-
-  const summary = el('div', { class: 'card digest-summary' },
-    el('div', { class: 'digest-summary-main' },
-      el('div', { class: 'digest-summary-date' }, fmtDate(pick(digest, ['run_date', 'date']) || data.name, true)),
-      present(digest.source_label)
-        ? el('div', { class: 'digest-summary-source' }, String(digest.source_label))
-        : null),
-    stats);
-
-  const profileSummary = pick(digest, ['profile_summary']);
-  if (profileSummary) {
-    summary.append(el('details', { class: 'digest-profile-note' },
-      el('summary', null, 'Profile used for this run'),
-      prose(profileSummary)));
+function dayMeta(day) {
+  const kept = Number(day.kept);
+  const scanned = Number(day.scanned);
+  const bits = [];
+  if (Number.isFinite(kept)) bits.push(kept + ' kept');
+  if (day.scanned !== null && day.scanned !== undefined && Number.isFinite(scanned)) {
+    bits.push(scanned + ' scanned');
   }
-  return summary;
+  return bits.length ? el('div', { class: 'day-meta' }, bits.join(' · ')) : null;
 }
 
-function emptyDigestCard(digest) {
-  const scanned = pick(digest, ['papers_scanned', 'scanned']);
-  const triaged = pick(digest, ['papers_triaged', 'triaged']);
-  const stats = el('div', { class: 'empty-stats' });
-  if (present(scanned) || scanned === 0) {
-    stats.append(el('div', { class: 'stat' },
-      el('span', { class: 'stat-value' }, String(scanned)),
-      el('span', { class: 'stat-label' }, 'papers scanned')));
-  }
-  if (present(triaged) || triaged === 0) {
-    stats.append(el('div', { class: 'stat' },
-      el('span', { class: 'stat-value' }, String(triaged)),
-      el('span', { class: 'stat-label' }, 'triaged closely')));
-  }
-  return el('div', { class: 'card empty-state' },
-    el('span', { class: 'empty-icon' }, svgIcon(ICON_CHECK)),
-    el('h3', null, 'Nothing cleared the bar'),
-    el('p', null, 'Every paper from this scan was read and weighed against your project — none were a strong enough fit to recommend. That’s the filter working.'),
-    stats.childElementCount ? stats : null);
+function emptyDayRow(day) {
+  const scanned = Number(day.scanned);
+  const hasScanned = day.scanned !== null && day.scanned !== undefined && Number.isFinite(scanned);
+  const text = hasScanned
+    ? 'scanned ' + scanned + ' — nothing cleared the bar'
+    : 'nothing cleared the bar';
+  return el('div', { class: 'day-empty' }, text);
 }
 
 /* ---------- paper cards ---------- */
-
-const SECTION_SPECS = [
-  ['What it is', ['what_it_is', 'what', 'description']],
-  ['Why it matters to us', ['why_it_matters', 'why_it_matters_to_us', 'why_matters', 'why']],
-  ['How to try it', ['how_to_try', 'how_to_try_it', 'how_to_apply', 'how']],
-];
 
 function paperCard(item) {
   const paper = item && typeof item.paper === 'object' && item.paper ? item.paper : (item || {});
@@ -468,82 +743,107 @@ function paperCard(item) {
   }
   card.append(head);
 
-  /* score meters */
-  const meters = el('div', { class: 'meters' });
+  /* compact score row */
+  const meters = el('div', { class: 'meters-row' });
   const meterSpecs = [
     ['Relevance', score10(item, ['relevance', 'relevance_score'])],
     ['Actionability', score10(item, ['actionability', 'actionability_score'])],
-    ['Impact vs effort', score10(item, ['impact_vs_effort', 'impact_versus_effort', 'impact'])],
+    ['Impact/effort', score10(item, ['impact_vs_effort', 'impact_versus_effort', 'impact'])],
   ];
   for (const [label, value] of meterSpecs) {
     if (value === null) continue;
-    meters.append(meter(label, value));
+    meters.append(meterMini(label, value));
   }
   if (meters.childElementCount > 0) card.append(meters);
 
-  /* annotated sections */
-  for (const [heading, keys] of SECTION_SPECS) {
-    const text = probe(item, keys);
-    if (typeof text !== 'string' || !text.trim()) continue;
-    card.append(el('section', { class: 'paper-section' },
-      el('h4', null, heading),
-      prose(text)));
+  /* "Helps with" chips — what this paper specifically advances */
+  const helps = probe(item, ['helps_with', 'helps', 'advances']);
+  if (Array.isArray(helps)) {
+    const chips = helps.filter(present).map((h) => el('span', { class: 'chip chip-help' }, String(h)));
+    if (chips.length > 0) {
+      card.append(el('div', { class: 'helps-row' },
+        el('span', { class: 'helps-label' }, 'Helps with'),
+        chips));
+    }
   }
 
-  /* optional abstract */
+  /* what it is — the lead */
+  const what = probe(item, ['what_it_is', 'what', 'description']);
+  if (typeof what === 'string' && what.trim()) {
+    card.append(el('div', { class: 'paper-lead' }, bullets(what)));
+  }
+
+  /* why it matters */
+  const why = probe(item, ['why_it_matters', 'why_it_matters_to_us', 'why_matters', 'why']);
+  if (typeof why === 'string' && why.trim()) {
+    card.append(el('section', { class: 'paper-section' },
+      el('h4', null, 'Why it matters'),
+      bullets(why)));
+  }
+
+  /* how to try it — collapsed by default */
+  const how = probe(item, ['how_to_try', 'how_to_try_it', 'how_to_apply', 'how']);
+  if (typeof how === 'string' && how.trim()) {
+    card.append(el('details', { class: 'paper-fold' },
+      el('summary', null, 'How to try it'),
+      el('div', { class: 'fold-body' }, bullets(how))));
+  }
+
+  /* optional abstract — collapsed */
   const abstract = pick(paper, ['abstract']) || pick(item, ['abstract']);
   if (typeof abstract === 'string' && abstract.trim()) {
-    card.append(el('details', { class: 'paper-abstract' },
+    card.append(el('details', { class: 'paper-fold' },
       el('summary', null, 'Abstract'),
-      prose(abstract)));
+      el('div', { class: 'fold-body' }, prose(abstract))));
   }
 
-  /* evidence footer */
+  /* evidence — collapsed by default */
   const evidence = probe(item, ['evidence', 'why_suggested', 'why_this_was_suggested', 'triage_reason', 'reasons']);
   if (present(evidence)) {
-    const block = el('div', { class: 'evidence' }, el('h4', null, 'Why this was suggested'));
+    const body = el('div', { class: 'fold-body evidence' });
     if (Array.isArray(evidence)) {
-      block.append(el('ul', null, evidence.filter(present).map((line) => el('li', null, String(line)))));
+      body.append(el('ul', { class: 'bullet-list' }, evidence.filter(present).map((line) => el('li', null, String(line)))));
     } else {
-      block.append(prose(String(evidence)));
+      body.append(bullets(String(evidence)));
     }
-    card.append(block);
+    card.append(el('details', { class: 'paper-fold' },
+      el('summary', null, 'Why this was suggested'),
+      body));
   }
 
-  /* link buttons */
+  /* footer: links + compact rating */
   const links = [
     ['Abstract', absUrl],
     ['PDF', pdfUrl],
     ['Code', codeUrl],
     ['Project page', projectUrl],
   ].filter(([, url]) => url);
+  const foot = el('div', { class: 'paper-foot' });
   if (links.length > 0) {
-    card.append(el('div', { class: 'paper-links' },
+    foot.append(el('div', { class: 'paper-links' },
       links.map(([label, url]) =>
         el('a', { class: 'btn-link', href: url, target: '_blank', rel: 'noopener noreferrer' }, label))));
   }
-
-  /* rating */
   const rating = el('div', { class: 'rating' });
   renderRating(rating, arxivId ? String(arxivId) : null);
-  card.append(rating);
+  foot.append(rating);
+  card.append(foot);
 
   return card;
 }
 
-function meter(label, value) {
+function meterMini(label, value) {
   const pct = Math.round((value / 10) * 100);
   const fill = el('div', { class: 'meter-fill' });
   fill.style.width = pct + '%';
-  return el('div', { class: 'meter' },
-    el('div', { class: 'meter-top' },
-      el('span', { class: 'meter-label' }, label),
-      el('span', { class: 'meter-value' }, fmtScore(value) + '/10')),
-    el('div', {
-      class: 'meter-track',
-      role: 'img',
-      'aria-label': label + ': ' + fmtScore(value) + ' out of 10',
-    }, fill));
+  return el('div', {
+    class: 'meter meter-mini',
+    role: 'img',
+    'aria-label': label + ': ' + fmtScore(value) + ' out of 10',
+  },
+    el('span', { class: 'meter-label' }, label),
+    el('div', { class: 'meter-track' }, fill),
+    el('span', { class: 'meter-value' }, fmtScore(value)));
 }
 
 /* ---------- rating ---------- */
@@ -575,7 +875,7 @@ function renderRating(host, arxivId, forceButtons) {
     return;
   }
 
-  host.append(el('span', { class: 'rating-prompt' }, 'Rate this pick'));
+  host.append(el('span', { class: 'rating-prompt' }, 'Rate'));
   for (const spec of VERDICTS) {
     const btn = el('button', { class: 'rate-btn', type: 'button', title: spec.recorded }, spec.button);
     if (!arxivId) {
@@ -633,7 +933,7 @@ function renderRatingForm(host, arxivId, spec) {
 }
 
 /* ======================================================================
- * Run view + shared run/log polling
+ * Run (button lives on the digest page; bar shows a passive status dot)
  * ==================================================================== */
 
 const RUN_POLL_MS = 1500;
@@ -642,15 +942,13 @@ let pollFailures = 0;
 
 function setRunningUI(running) {
   state.running = running;
-  const spinner = $('#topbar-spinner');
-  if (spinner) spinner.hidden = !running;
-  const topRun = $('#topbar-run');
-  if (topRun) {
-    topRun.disabled = running;
-    topRun.textContent = running ? 'Running…' : 'Run';
+  const barStatus = $('#topbar-status');
+  if (barStatus) barStatus.hidden = !running;
+  const runBtn = $('#run-today');
+  if (runBtn) {
+    runBtn.disabled = running;
+    runBtn.textContent = running ? 'Running…' : 'Run today’s digest';
   }
-  const bigRun = $('#run-now');
-  if (bigRun) bigRun.disabled = running;
   const status = $('#run-status');
   if (status) status.hidden = !running;
   const statusText = $('#run-status-text');
@@ -659,13 +957,27 @@ function setRunningUI(running) {
       ? 'Rebuilding the project profile…'
       : 'Pipeline is running…';
   }
+  const logWrap = $('#run-log-wrap');
+  if (logWrap && running) {
+    logWrap.hidden = false;
+    logWrap.open = true;
+  }
   const rebuild = $('#profile-rebuild');
   if (rebuild) rebuild.disabled = running;
 }
 
+function setBarStatusText(data) {
+  const textEl = $('#topbar-status-text');
+  if (!textEl) return;
+  const proj = data && present(data.project) ? String(data.project) : null;
+  const mine = activeName();
+  textEl.textContent = proj && mine && proj !== mine ? 'running ' + proj + '…' : 'running…';
+}
+
 async function startRun(kind) {
   if (state.running) {
-    showView('run');
+    toast('A run is already in progress', 'info');
+    if (state.view !== 'digest') showView('digest');
     return;
   }
   const refreshEl = $('#run-refresh-profile');
@@ -689,6 +1001,8 @@ async function startRun(kind) {
   beginPolling(kind);
 }
 
+/* Polling only happens while a run is live (started here or discovered via
+ * /api/status on load) — it stops as soon as /api/run/log reports idle. */
 function beginPolling(kind) {
   state.runKind = kind || 'run';
   setRunningUI(true);
@@ -715,6 +1029,7 @@ async function pollRunLog() {
     return;
   }
   renderRunLog(data && data.lines);
+  setBarStatusText(data);
   if (data && data.running) {
     pollTimer = setTimeout(pollRunLog, RUN_POLL_MS);
   } else {
@@ -730,7 +1045,6 @@ function renderRunLog(lines) {
   pre.textContent = Array.isArray(lines) && lines.length
     ? lines.map(String).join('\n')
     : '(waiting for output…)';
-  box.hidden = false;
   if (atBottom) box.scrollTop = box.scrollHeight;
 }
 
@@ -743,13 +1057,15 @@ function finishRun(result) {
   const isError = /\b(error|errored|fail|failed|failure|exception|traceback|aborted)\b/i.test(text);
   renderRunResult(kind, text, isError);
 
-  state.digestsStale = true;
   loadStatus();
 
   if (kind === 'profile') {
     state.loaded.profile = false;
-    const profileView = $('#view-profile');
-    if (profileView && !profileView.hidden) loadProfile();
+    if (state.view === 'profile') loadProfile();
+  } else if (state.view === 'digest') {
+    loadTimeline(); // new papers appear at the top of the timeline
+  } else {
+    state.digestsStale = true;
   }
 
   if (isError) toast(kind === 'profile' ? 'Profile rebuild failed' : 'Run finished with an error', 'error');
@@ -761,21 +1077,8 @@ function renderRunResult(kind, text, isError) {
   if (!box) return;
   box.replaceChildren();
   box.className = 'run-result ' + (isError ? 'error' : 'success');
-
-  const fallback = kind === 'profile'
-    ? 'Profile rebuild complete.'
-    : 'Run complete.';
+  const fallback = kind === 'profile' ? 'Profile rebuild complete.' : 'Run complete.';
   box.append(el('span', { class: 'result-msg' }, text || fallback));
-
-  if (!isError && kind !== 'profile') {
-    const view = el('button', { class: 'btn btn-primary btn-small', type: 'button' }, 'View digest');
-    view.addEventListener('click', async () => {
-      state.digestsStale = false;
-      await loadDigests(true);
-      showView('digest');
-    });
-    box.append(view);
-  }
   box.hidden = false;
 }
 
@@ -918,7 +1221,7 @@ function toastHint() {
   if (hintShown) return;
   hintShown = true;
   setTimeout(() => {
-    if (state.running) toast('Follow progress in the Run tab', 'info');
+    if (state.running) toast('Follow progress on the Digest page', 'info');
   }, 600);
 }
 
@@ -997,8 +1300,25 @@ function renderMemory(mem) {
 }
 
 /* ======================================================================
- * Init
+ * Global events + init
  * ==================================================================== */
+
+function onDocumentClick(event) {
+  if (!state.menuOpen) return;
+  const menu = $('#project-menu');
+  const btn = $('#project-menu-btn');
+  const target = event.target;
+  const within = (node) => node && target && typeof node.contains === 'function' && node.contains(target);
+  if (within(menu) || within(btn) || target === menu || target === btn) return;
+  closeProjectMenu();
+}
+
+function onDocumentKeydown(event) {
+  if (event.key === 'Escape') {
+    if (state.modalOpen) closeNewProjectModal();
+    else if (state.menuOpen) closeProjectMenu();
+  }
+}
 
 function init() {
   document.querySelectorAll('.tab').forEach((tab) => {
@@ -1006,17 +1326,29 @@ function init() {
   });
   window.addEventListener('hashchange', () => showView(location.hash.slice(1)));
 
-  $('#topbar-run').addEventListener('click', () => {
-    showView('run');
-    startRun('run');
-  });
-  $('#run-now').addEventListener('click', () => startRun('run'));
-  $('#digest-select').addEventListener('change', (e) => loadDigest(e.target.value));
+  $('#run-today').addEventListener('click', () => startRun('run'));
   $('#config-save').addEventListener('click', saveConfig);
 
+  /* project dropdown */
+  $('#project-menu-btn').addEventListener('click', toggleProjectMenu);
+  document.addEventListener('click', onDocumentClick);
+  document.addEventListener('keydown', onDocumentKeydown);
+
+  /* new-project modal */
+  const backdrop = $('#modal-backdrop');
+  backdrop.addEventListener('click', (e) => { if (e.target === backdrop) closeNewProjectModal(); });
+  backdrop.addEventListener('keydown', trapModalFocus);
+  $('#new-project-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    submitNewProject();
+  });
+  $('#np-cancel').addEventListener('click', closeNewProjectModal);
+
+  updateBrand();
   showView(location.hash.slice(1) || 'digest');
+  loadProjects();
   loadStatus();
-  loadDigests(true);
+  loadTimeline();
 }
 
 document.addEventListener('DOMContentLoaded', init);
