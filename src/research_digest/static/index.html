@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f6f6f3">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#111110">
+  <title>Research Digest</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='3' y='3' width='26' height='26' rx='7' fill='%232a78d6'/%3E%3Cpath d='M9 21.5 14 11l3.4 6.6L20 14l3 7.5' fill='none' stroke='white' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-text">
+          <span id="project-name" class="brand-name">Research Digest</span>
+          <span class="brand-sub">daily research digest</span>
+        </span>
+      </div>
+
+      <nav class="tabs" role="tablist" aria-label="Views">
+        <button type="button" class="tab" data-view="digest" role="tab" aria-selected="false">Digest</button>
+        <button type="button" class="tab" data-view="run" role="tab" aria-selected="false">Run</button>
+        <button type="button" class="tab" data-view="profile" role="tab" aria-selected="false">Profile</button>
+        <button type="button" class="tab" data-view="settings" role="tab" aria-selected="false">Settings</button>
+      </nav>
+
+      <div class="topbar-actions">
+        <span id="topbar-spinner" class="spinner" hidden aria-label="Pipeline running"></span>
+        <button type="button" id="topbar-run" class="btn btn-primary btn-small">Run</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+
+    <!-- ============ Digest ============ -->
+    <section id="view-digest" class="view" hidden>
+      <div class="view-head">
+        <h1 class="view-title">Digest</h1>
+        <div id="digest-picker" class="digest-picker" hidden>
+          <label class="picker-label" for="digest-select">Day</label>
+          <select id="digest-select" aria-label="Choose a digest"></select>
+        </div>
+      </div>
+      <div id="digest-body" class="digest-body" aria-live="polite"></div>
+    </section>
+
+    <!-- ============ Run ============ -->
+    <section id="view-run" class="view" hidden>
+      <div class="view-head">
+        <h1 class="view-title">Run</h1>
+      </div>
+
+      <div class="card run-panel">
+        <div class="run-panel-copy">
+          <h2>Run the pipeline</h2>
+          <p class="muted">Scan today's papers, triage them against your project profile, and write an annotated digest. Typically takes a few minutes.</p>
+        </div>
+        <div class="run-panel-actions">
+          <label class="checkbox">
+            <input type="checkbox" id="run-refresh-profile">
+            <span>Refresh profile first</span>
+          </label>
+          <button type="button" id="run-now" class="btn btn-primary btn-big">Run now</button>
+        </div>
+      </div>
+
+      <div id="run-status" class="run-status" hidden>
+        <span class="spinner" aria-hidden="true"></span>
+        <span id="run-status-text">Pipeline is running…</span>
+      </div>
+
+      <div id="run-result" class="run-result" hidden></div>
+
+      <div id="run-log" class="run-log" hidden tabindex="0" aria-label="Run log">
+        <pre id="run-log-lines"></pre>
+      </div>
+    </section>
+
+    <!-- ============ Profile ============ -->
+    <section id="view-profile" class="view" hidden>
+      <div class="view-head">
+        <h1 class="view-title">Project profile</h1>
+      </div>
+      <div id="profile-body" aria-live="polite"></div>
+    </section>
+
+    <!-- ============ Settings ============ -->
+    <section id="view-settings" class="view" hidden>
+      <div class="view-head">
+        <h1 class="view-title">Settings</h1>
+      </div>
+
+      <div class="card settings-card">
+        <h2>Configuration</h2>
+        <p class="muted">Raw <code>config.yaml</code> — repos to read, arXiv categories, thresholds, delivery.</p>
+        <textarea id="config-yaml" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Configuration YAML"></textarea>
+        <div class="settings-actions">
+          <button type="button" id="config-save" class="btn btn-primary">Save</button>
+          <span id="config-error" class="inline-error" role="alert" hidden></span>
+        </div>
+      </div>
+
+      <div class="card memory-card">
+        <h2>Memory</h2>
+        <p class="muted">What the digest remembers between runs. Read-only.</p>
+        <div id="memory-body" class="memory-body">
+          <p class="muted">Loading…</p>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

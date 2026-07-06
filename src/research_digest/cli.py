@@ -164,6 +164,36 @@ def cmd_schedule(args) -> int:
     return 0
 
 
+def cmd_ui(args) -> int:
+    # Lazy imports: the rest of the CLI must keep working when the web extras
+    # are missing, and this failure should name the absent package.
+    try:
+        import uvicorn
+
+        from .webapp import create_app
+    except ModuleNotFoundError as exc:
+        print(
+            f"Error: the web UI needs the '{exc.name}' package. "
+            'Install it with:  pip install "fastapi>=0.115" "uvicorn>=0.30" "markdown>=3.5"',
+            file=sys.stderr,
+        )
+        return 1
+    import threading
+    import webbrowser
+
+    config_path = Path(args.config).resolve()
+    load_config(config_path)  # fail fast with the usual friendly config errors
+    app = create_app(config_path)
+    url = f"http://127.0.0.1:{args.port}"
+    if not args.no_browser:
+        timer = threading.Timer(1.0, webbrowser.open, args=(url,))
+        timer.daemon = True
+        timer.start()
+    print(f"research-digest UI: {url}  (Ctrl-C to stop)")
+    uvicorn.run(app, host="127.0.0.1", port=args.port)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     # Shared --config option, accepted both before and after the subcommand.
     # SUPPRESS keeps the subparser from clobbering a value (or the default)
@@ -212,6 +242,13 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("schedule", parents=[common],
                        help="print cron/launchd instructions for the daily run")
     p.set_defaults(func=cmd_schedule)
+
+    p = sub.add_parser("ui", parents=[common],
+                       help="serve the local web UI on 127.0.0.1")
+    p.add_argument("--port", type=int, default=8377, help="port to listen on")
+    p.add_argument("--no-browser", action="store_true",
+                   help="do not open a browser tab automatically")
+    p.set_defaults(func=cmd_ui)
     return parser
 
 

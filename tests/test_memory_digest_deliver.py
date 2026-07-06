@@ -253,13 +253,22 @@ def test_add_rating_normalizes_version_suffix(tmp_path, make_paper):
 
 
 def test_write_digest(tmp_path):
-    path = write_digest("# hello", date(2026, 7, 5), tmp_path / "out")
+    path = write_digest("# hello", _digest([]), tmp_path / "out")
     assert path.name == "2026-07-05.md"
     assert path.read_text(encoding="utf-8") == "# hello"
 
 
+def test_write_digest_writes_json_sibling(tmp_path):
+    d = _digest([])
+    path = write_digest("# hello", d, tmp_path / "out")
+    data = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+    assert data == d.model_dump(mode="json")
+    assert data["run_date"] == "2026-07-05"
+    assert data["papers_scanned"] == 100
+
+
 def test_write_digest_never_clobbers_same_day(tmp_path):
-    d = date(2026, 7, 5)
+    d = _digest([])
     first = write_digest("# morning", d, tmp_path / "out")
     second = write_digest("# midday rerun", d, tmp_path / "out")
     third = write_digest("# evening rerun", d, tmp_path / "out")
@@ -269,6 +278,20 @@ def test_write_digest_never_clobbers_same_day(tmp_path):
     assert first.read_text(encoding="utf-8") == "# morning"
     assert second.read_text(encoding="utf-8") == "# midday rerun"
     assert third.read_text(encoding="utf-8") == "# evening rerun"
+    # each markdown file got a json sibling on the SAME stem
+    for p in (first, second, third):
+        assert p.with_suffix(".json").exists()
+
+
+def test_write_digest_stem_skips_orphan_json(tmp_path):
+    # A leftover .json without its .md still claims the stem: one decision
+    # covers both files, so neither is ever half-overwritten.
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "2026-07-05.json").write_text("{}", encoding="utf-8")
+    path = write_digest("# rerun", _digest([]), out)
+    assert path.name == "2026-07-05-2.md"
+    assert (out / "2026-07-05.json").read_text(encoding="utf-8") == "{}"
 
 
 def test_deliver_writes_file_without_slack(tmp_path, monkeypatch):
@@ -276,3 +299,4 @@ def test_deliver_writes_file_without_slack(tmp_path, monkeypatch):
     d = _digest([])
     path = deliver("body", d, cfg)
     assert path.exists()
+    assert path.with_suffix(".json").exists()

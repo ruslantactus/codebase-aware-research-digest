@@ -1,6 +1,7 @@
 """Stage 4 — deliver the digest (markdown file, optional Slack/email/Notion)."""
 from __future__ import annotations
 
+import json
 import logging
 import re
 import smtplib
@@ -26,18 +27,24 @@ NOTION_TEXT_LIMIT = 2000  # max chars per rich_text run
 NOTION_BLOCK_BATCH = 100  # max blocks per create/append request
 
 
-def write_digest(markdown: str, run_date: date, output_dir: Union[str, Path]) -> Path:
+def write_digest(markdown: str, digest: Digest, output_dir: Union[str, Path]) -> Path:
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
-    stem = run_date.isoformat()
+    base = digest.run_date.isoformat()
     # Never clobber an earlier digest from the same day (e.g. a rerun that
-    # found new papers): pick the first free '<date>.md', '<date>-2.md', ….
-    path = out / f"{stem}.md"
+    # found new papers): pick the first free '<date>', '<date>-2', …. One stem
+    # decision covers both the .md and its structured .json sibling, so a stem
+    # is taken as soon as EITHER file exists.
+    stem = base
     suffix = 2
-    while path.exists():
-        path = out / f"{stem}-{suffix}.md"
+    while (out / f"{stem}.md").exists() or (out / f"{stem}.json").exists():
+        stem = f"{base}-{suffix}"
         suffix += 1
+    path = out / f"{stem}.md"
     path.write_text(markdown, encoding="utf-8")
+    (out / f"{stem}.json").write_text(
+        json.dumps(digest.model_dump(mode="json"), indent=2), encoding="utf-8"
+    )
     return path
 
 
@@ -212,7 +219,7 @@ def post_to_notion(
 
 
 def deliver(markdown: str, digest: Digest, config: Config) -> Path:
-    path = write_digest(markdown, digest.run_date, config.delivery.output_dir)
+    path = write_digest(markdown, digest, config.delivery.output_dir)
     log.info("Digest written to %s", path)
     webhook = config.slack_webhook()
     if webhook:

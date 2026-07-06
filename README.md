@@ -79,6 +79,7 @@ python3.12 -m venv .venv
 # Private repos / higher rate limits (optional): export GITHUB_TOKEN=…
 
 .venv/bin/research-digest init      # writes config.yaml — edit it
+.venv/bin/research-digest ui        # or do everything from the browser instead
 .venv/bin/research-digest run --dry-run   # sanity check: fetch + counts, no LLM calls
 .venv/bin/research-digest profile   # build & inspect the project state profile
 .venv/bin/research-digest run       # produce today's digest
@@ -97,10 +98,28 @@ description, repositories, arXiv categories, and filter aggressiveness.
 | `research-digest rate <arxiv_id> up\|down\|adopted [--note …]` | Record feedback; `adopted` = you actually use it. |
 | `research-digest history` | List past digests, memory size, feedback, adopted papers. |
 | `research-digest schedule` | Print cron / macOS launchd instructions for the daily run. |
+| `research-digest ui [--port 8377]` | Open the local web UI — digests, ratings, profile, settings, runs. |
 
 Every command accepts `--config path/to/config.yaml` (before or after the
 subcommand); the default is `./config.yaml`. Unknown keys in the config file
 are rejected with an error naming the key, so typos fail fast.
+
+## Web UI
+
+`research-digest ui` starts a local server (127.0.0.1 only) and opens the
+browser — no terminal needed after that:
+
+- **Digest** — each recommendation as a card: scores, what-it-is /
+  why-it-matters / how-to-try, evidence, links, and 👍 / 👎 / ★ Adopted
+  rating buttons with notes. Past digests via the day picker.
+- **Run** — a Run-now button with a live log console.
+- **Profile** — the inferred mission, progress, component pillars with
+  status chips, and next steps, with a rebuild button.
+- **Settings** — edit the config with validation (bad YAML is rejected with
+  the error shown, nothing is saved), plus memory and feedback stats.
+
+Runs started from the UI (and the CLI) persist a structured `.json` next to
+each digest `.md`; older markdown-only digests still render read-only.
 
 ## Repo access & trust
 
