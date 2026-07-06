@@ -442,6 +442,7 @@ const state = {
   timelineDays: [],
   digestsStale: false,
   running: false,
+  stopping: false, // stop requested; run halts at the next stage boundary
   runKind: null, // 'run' | 'profile'
   loaded: { profile: false, settings: false },
   ratings: loadRatings(),
@@ -1204,6 +1205,7 @@ function renderRatingForm(host, arxivId, spec) {
 const RUN_POLL_MS = 1500;
 let pollTimer = null;
 let pollFailures = 0;
+let lastRunLogData = null; // most recent /api/run/log payload (for topbar text)
 
 function setRunningUI(running) {
   state.running = running;
@@ -1222,6 +1224,9 @@ function setRunningUI(running) {
       ? 'Rebuilding the project profile…'
       : 'Pipeline is running…';
   }
+  const stopBtn = $('#run-stop');
+  if (stopBtn) stopBtn.hidden = !running;
+  if (!running) setStoppingUI(false);
   const logWrap = $('#run-log-wrap');
   if (logWrap && running) {
     logWrap.hidden = false;
@@ -1231,12 +1236,56 @@ function setRunningUI(running) {
   if (rebuild) rebuild.disabled = running;
 }
 
+/** Stop requested (via our button OR seen as stopping:true from the poller) —
+ * disable the Stop button and flip the status texts until the run ends. */
+function setStoppingUI(stopping) {
+  state.stopping = !!stopping;
+  const stopBtn = $('#run-stop');
+  if (stopBtn) {
+    stopBtn.disabled = state.stopping;
+    stopBtn.textContent = state.stopping ? 'Stopping…' : 'Stop';
+  }
+  if (state.stopping) {
+    const statusText = $('#run-status-text');
+    if (statusText) statusText.textContent = 'Stopping — finishing the current stage…';
+  }
+  if (state.running) setBarStatusText(lastRunLogData);
+}
+
 function setBarStatusText(data) {
   const textEl = $('#topbar-status-text');
   if (!textEl) return;
+  const verb = state.stopping || (data && data.stopping) ? 'stopping' : 'running';
   const proj = data && present(data.project) ? String(data.project) : null;
   const mine = activeName();
-  textEl.textContent = proj && mine && proj !== mine ? 'running ' + proj + '…' : 'running…';
+  textEl.textContent = proj && mine && proj !== mine ? verb + ' ' + proj + '…' : verb + '…';
+}
+
+/** Stop button — the run halts at the next stage boundary (in-flight LLM
+ * batch finishes first); nothing is written, nothing is marked seen. */
+async function stopRun() {
+  if (state.stopping) return;
+  const stopBtn = $('#run-stop');
+  if (stopBtn) stopBtn.disabled = true; // no double POST while in flight
+  try {
+    await api('/api/run/stop', { method: 'POST' }); // project-scoped like /api/run
+  } catch (err) {
+    if (err.status === 409) {
+      toast('no run in progress', 'error');
+      if (state.running) {
+        // UI thought a run was live — resync from /api/run/log right now
+        clearTimeout(pollTimer);
+        pollRunLog();
+      } else {
+        loadStatus();
+      }
+    } else {
+      toast('Could not stop the run: ' + err.message, 'error');
+    }
+    if (stopBtn && !state.stopping) stopBtn.disabled = false;
+    return;
+  }
+  setStoppingUI(true); // 202 — the poller's stopping:true may also arrive first
 }
 
 async function startRun(kind) {
@@ -1279,6 +1328,7 @@ async function startRun(kind) {
 function beginPolling(kind) {
   state.runKind = kind || 'run';
   setRunningUI(true);
+  setStoppingUI(false); // fresh attach — the first poll re-flags stopping runs
   const result = $('#run-result');
   if (result) result.hidden = true;
   const usageLine = $('#run-usage-line');
@@ -1303,7 +1353,11 @@ async function pollRunLog() {
     pollTimer = setTimeout(pollRunLog, RUN_POLL_MS);
     return;
   }
+  lastRunLogData = data || null;
   renderRunLog(data && data.lines);
+  // escalate only — never flip Stopping… back to Stop while the run is live
+  // (our 202 handler may have set it before this poll response arrived)
+  if (data && data.running && data.stopping) setStoppingUI(true);
   setBarStatusText(data);
   if (data && data.running) {
     pollTimer = setTimeout(pollRunLog, RUN_POLL_MS);
@@ -1329,8 +1383,12 @@ function finishRun(result, usage) {
   setRunningUI(false);
 
   const text = typeof result === 'string' ? result.trim() : '';
-  const isError = /\b(error|errored|fail|failed|failure|exception|traceback|aborted)\b/i.test(text);
-  renderRunResult(kind, text, isError);
+  // "cancelled:" results (run stopped on request) are neutral, never errors —
+  // check the prefix first so keywords inside the message can't misclassify
+  const isCancelled = /^cancelled\b/i.test(text);
+  const isError = !isCancelled
+    && /\b(error|errored|fail|failed|failure|exception|traceback|aborted)\b/i.test(text);
+  renderRunResult(kind, text, isCancelled ? 'stopped' : (isError ? 'error' : 'success'));
   renderRunUsage(usage);
 
   loadStatus();
@@ -1345,15 +1403,25 @@ function finishRun(result, usage) {
   }
   if (state.view === 'settings') loadUsage(); // reflect this run's consumption immediately
 
-  if (isError) toast(kind === 'profile' ? 'Profile rebuild failed' : 'Run finished with an error', 'error');
+  if (isCancelled) toast(kind === 'profile' ? 'Profile rebuild stopped' : 'Run stopped', 'info');
+  else if (isError) toast(kind === 'profile' ? 'Profile rebuild failed' : 'Run finished with an error', 'error');
   else toast(kind === 'profile' ? 'Profile rebuilt' : 'Digest run finished', 'success');
 }
 
-function renderRunResult(kind, text, isError) {
+/** status: 'success' | 'error' | 'stopped' (neutral — run cancelled on request). */
+function renderRunResult(kind, text, status) {
   const box = $('#run-result');
   if (!box) return;
   box.replaceChildren();
-  box.className = 'run-result ' + (isError ? 'error' : 'success');
+  box.className = 'run-result ' + status;
+  if (status === 'stopped') {
+    box.append(el('span', { class: 'result-msg' },
+      'Run stopped — nothing was written; papers will be retried next run.'));
+    const detail = text.replace(/^cancelled:?\s*/i, '').trim();
+    if (detail) box.append(el('span', { class: 'result-detail' }, detail));
+    box.hidden = false;
+    return;
+  }
   const fallback = kind === 'profile' ? 'Profile rebuild complete.' : 'Run complete.';
   box.append(el('span', { class: 'result-msg' }, text || fallback));
   box.hidden = false;
@@ -1751,6 +1819,8 @@ function init() {
   window.addEventListener('hashchange', () => showView(location.hash.slice(1)));
 
   $('#run-today').addEventListener('click', () => startRun('run'));
+  const stopBtn = $('#run-stop'); // guarded: a stale cached index.html may lack it
+  if (stopBtn) stopBtn.addEventListener('click', stopRun);
   $('#config-save').addEventListener('click', saveConfig);
 
   /* project dropdown */
