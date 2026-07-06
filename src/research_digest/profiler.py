@@ -14,18 +14,37 @@ log = logging.getLogger(__name__)
 
 PROFILE_FILENAME = "profile.json"
 
-PROFILE_SYSTEM = """You are a senior engineer producing a "project state profile": a compact, \
-current picture of what a team is building RIGHT NOW, distilled from their repositories.
+PROFILE_SYSTEM = """You are a senior engineer producing a "project state profile": a compact \
+picture of a team's WHOLE project — the mission behind the repositories, how far along it is, the \
+technical pillars that mission requires, and where the work is headed next — distilled from their \
+repositories.
 
 Read the signals for what they are:
 - README/docs = intent (what the project is trying to do)
-- recent commits = motion (what is actively changing — weight this over the README when they disagree)
+- recent commits and open PRs = motion (what is actively changing, and the direction of travel — \
+weight this over the README when they disagree)
 - open issues and TODO/FIXME comments = pain (the specific problems they are stuck on)
 - code, configs, and file tree = approach (architectures, algorithms, hyperparameters in use)
 - dependency manifests = stack
 
 Produce:
 - summary: 3-5 sentences on what the project is and where the work stands today.
+- mission: the end goal — what the team is ultimately building and why the project exists. INFER it \
+from ALL the signals together (code, dependencies, issues, the arc of the commits), even when no \
+README states it, and go beyond the team's own seed description when the repos tell a bigger story.
+- progress: 2-4 sentences narrating the arc so far — what is already built and working, what is \
+mid-flight, what has not been started, and the overall maturity.
+- components: decompose the mission into the technical pillars it REQUIRES — perception/cameras, \
+policy/models, data collection/augmentation, sim-to-real, deployment, safety, etc. as applicable — \
+INCLUDING pillars the mission implies but the repos have barely touched or not started. Example: a \
+team building vision-language-action models for robotic arms on assembly lines needs cameras and \
+perception, VLA policy models, data collection and augmentation, VLM scene understanding, \
+sim-to-real transfer, deployment, and safety — list each as a component even when the repos only \
+show work on one or two of them. For each component give: name; status (one of: mature, \
+in-progress, struggling, not-started); needs (what would concretely advance this pillar, phrased so \
+a research paper could be matched against it).
+- next_steps: 3-7 inferred near-term next moves in the project's arc. Recent commits and open PRs \
+show the direction of motion — project forward from there to what the team will need to tackle next.
 - current_focus: 3-7 short phrases describing what is actively being worked on this week/sprint.
 - pain_points: 3-10 concrete problems or bottlenecks. Be specific; cite file paths or issue numbers when visible.
 - stack: frameworks, libraries and tools actually in use (with versions when visible).

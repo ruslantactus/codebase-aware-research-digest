@@ -5,6 +5,7 @@ import pytest
 from research_digest.analyzer import analyze_papers
 from research_digest.config import FilterConfig
 from research_digest.models import (
+    ComponentArea,
     PaperAssessment,
     ProjectProfile,
     TriageBatch,
@@ -14,8 +15,17 @@ from research_digest.triage import CHUNK_SIZE, triage_papers
 
 PROFILE = ProjectProfile(
     summary="ACT imitation learning.",
+    mission="Assembly-line manipulation with VLA policies.",
+    progress="Policy training works; sim-to-real not started.",
     current_focus=["chunk stability"],
     pain_points=["slow sampling"],
+    components=[
+        ComponentArea(
+            name="sim-to-real", status="not-started",
+            needs="domain randomization for contact-rich tasks",
+        )
+    ],
+    next_steps=["stand up a sim-to-real pipeline"],
     stack=["PyTorch"],
     keywords=["action chunking"],
     cross_domain_hints=["consistency models"],
@@ -54,6 +64,32 @@ def test_triage_keeps_only_above_threshold(fake_backend_factory, make_paper):
     user = backend.calls[0]["user"]
     assert "chunk stability" in user
     assert "2507.00002" in user
+
+
+def test_triage_system_prompt_scores_roadmap_fit(fake_backend_factory, make_paper):
+    backend = fake_backend_factory([TriageBatch(results=[])])
+    triage_papers(
+        backend, model="m", profile=PROFILE, papers=[make_paper()], threshold=6
+    )
+    system = backend.calls[0]["system"]
+    # roadmap matching: component needs and next steps score high even when
+    # unrelated to this week's sprint focus
+    assert "component's stated needs or an inferred next step" in system
+    assert "unrelated to this week's sprint focus" in system
+    # fit-not-similarity and cross-domain instructions survive
+    assert "not for general topical similarity" in system
+    assert "different field than the team's" in system
+
+
+def test_triage_prompt_carries_components_and_next_steps(fake_backend_factory, make_paper):
+    backend = fake_backend_factory([TriageBatch(results=[])])
+    triage_papers(
+        backend, model="m", profile=PROFILE, papers=[make_paper()], threshold=6
+    )
+    user = backend.calls[0]["user"]
+    assert "sim-to-real [not-started]: domain randomization for contact-rich tasks" in user
+    assert "stand up a sim-to-real pipeline" in user
+    assert "Mission: Assembly-line manipulation with VLA policies." in user
 
 
 def test_triage_chunks_large_batches(fake_backend_factory, make_paper):
@@ -166,6 +202,30 @@ def test_analysis_prompt_asks_for_stack_compatibility_judgment(
     system = backend.calls[0]["system"]
     assert "drops cleanly into the team's existing stack" in system
     assert "block or complicate integration" in system
+
+
+def test_analysis_system_prompt_judges_against_roadmap(fake_backend_factory, make_paper):
+    backend = fake_backend_factory([_assessment()])
+    analyze_papers(
+        backend, model="m", profile=PROFILE, papers=[make_paper()], filter_cfg=FilterConfig()
+    )
+    system = backend.calls[0]["system"]
+    assert "Judge each paper against the WHOLE roadmap" in system
+    assert "inferred next steps" in system
+    # upcoming-need papers must say so explicitly in why_it_matters
+    assert "serves an upcoming need rather than a current pain" in system
+    assert "your roadmap points at X next; this gets you there" in system
+
+
+def test_analysis_prompt_carries_components_and_next_steps(fake_backend_factory, make_paper):
+    backend = fake_backend_factory([_assessment()])
+    analyze_papers(
+        backend, model="m", profile=PROFILE, papers=[make_paper()], filter_cfg=FilterConfig()
+    )
+    user = backend.calls[0]["user"]
+    assert "sim-to-real [not-started]: domain randomization for contact-rich tasks" in user
+    assert "stand up a sim-to-real pipeline" in user
+    assert "Mission: Assembly-line manipulation with VLA policies." in user
 
 
 def test_analysis_prompt_includes_adopted_block_when_present(fake_backend_factory, make_paper):

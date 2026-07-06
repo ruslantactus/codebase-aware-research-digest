@@ -14,6 +14,7 @@ import requests
 from . import llm
 from .config import ConfigError, load_config
 from .memory import Memory
+from .models import ProjectProfile
 from .pipeline import run_pipeline
 from .profiler import get_profile, is_fresh, load_cached_profile
 from .repo_reader import read_repos
@@ -32,6 +33,31 @@ def cmd_init(args) -> int:
     return 0
 
 
+def _render_profile(profile: ProjectProfile) -> str:
+    """Human-readable layout for the `profile` command."""
+    lines = [
+        f"Mission: {profile.mission}",
+        "",
+        f"Progress: {profile.progress}",
+        "",
+        "Components:",
+    ]
+    lines += [f"  - {c.name} [{c.status}]: {c.needs}" for c in profile.components]
+    lines += ["", "Next steps:"]
+    lines += [f"  - {s}" for s in profile.next_steps]
+    lines += ["", f"Summary: {profile.summary}", "", "Current focus:"]
+    lines += [f"  - {f}" for f in profile.current_focus]
+    lines += ["", "Pain points:"]
+    lines += [f"  - {p}" for p in profile.pain_points]
+    lines += [
+        "",
+        f"Stack: {', '.join(profile.stack)}",
+        f"Keywords: {', '.join(profile.keywords)}",
+        f"Adjacent research areas: {', '.join(profile.cross_domain_hints)}",
+    ]
+    return "\n".join(lines)
+
+
 def cmd_profile(args) -> int:
     config = load_config(args.config)
     profile = None if args.refresh else load_cached_profile(config.state_dir)
@@ -47,7 +73,7 @@ def cmd_profile(args) -> int:
             lambda: read_repos(config.repos, config.github_token()),
             force_refresh=args.refresh,
         )
-    print(profile.compact())
+    print(_render_profile(profile))
     print(
         f"\n(generated {profile.generated_at:%Y-%m-%d %H:%M} UTC "
         f"from {len(profile.sources)} source(s))"

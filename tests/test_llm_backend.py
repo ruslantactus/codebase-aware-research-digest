@@ -39,7 +39,11 @@ class FakeSDKClient:
         self.messages = FakeMessages(outputs)
 
 
-DRAFT = ProfileDraft(summary="ACT imitation learning on a 6-DoF arm.")
+DRAFT = ProfileDraft(
+    summary="ACT imitation learning on a 6-DoF arm.",
+    mission="Reliable bin-picking with a 6-DoF arm.",
+    progress="Policy training works; deployment not started.",
+)
 
 
 def test_anthropic_backend_passes_args_and_returns_output():

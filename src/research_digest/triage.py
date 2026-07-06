@@ -10,17 +10,24 @@ log = logging.getLogger(__name__)
 CHUNK_SIZE = 20
 
 TRIAGE_SYSTEM = """You triage new arXiv papers for ONE engineering team. Score each paper 0-10 \
-for fit to the team's CURRENT problems — not for general topical similarity.
+for fit to the team's problems and roadmap — not for general topical similarity.
+
+The profile describes the whole project: its mission, the component areas that mission requires \
+(each with a status and stated needs), and the inferred next steps. A paper that advances a \
+component's stated needs or an inferred next step deserves a HIGH score even when it is unrelated \
+to this week's sprint focus — the roadmap counts as much as the current sprint.
 
 Scoring guide:
-- 9-10: directly addresses a named pain point or current-focus item with an adoptable technique.
-- 7-8: strong fit — clearly useful for the current focus, or a cross-domain technique that plausibly \
-solves a stated pain point.
-- 4-6: same broad area, but no concrete connection to what the team is doing right now.
+- 9-10: directly addresses a named pain point, a current-focus item, a component's stated needs, or \
+an inferred next step with an adoptable technique.
+- 7-8: strong fit — clearly useful for the current focus or the roadmap, or a cross-domain \
+technique that plausibly solves a stated pain point or component need.
+- 4-6: same broad area, but no concrete connection to the team's problems or roadmap.
 - 0-3: unrelated, purely theoretical for this team, or generic surveys/benchmarks.
 
-Cross-domain papers that plausibly solve a stated pain point deserve HIGH scores even when they come \
-from a different field than the team's. Return a result for every paper, using its exact arxiv_id."""
+Cross-domain papers that plausibly solve a stated pain point or component need deserve HIGH scores \
+even when they come from a different field than the team's. Return a result for every paper, using \
+its exact arxiv_id."""
 
 
 def _papers_block(papers: list[Paper]) -> str:

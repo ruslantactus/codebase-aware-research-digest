@@ -2,8 +2,9 @@ import json
 from datetime import datetime, timedelta, timezone
 
 from research_digest.config import Config
-from research_digest.models import ProfileDraft, ProjectProfile, RepoSignals
+from research_digest.models import ComponentArea, ProfileDraft, ProjectProfile, RepoSignals
 from research_digest.profiler import (
+    PROFILE_SYSTEM,
     build_profile,
     get_profile,
     is_fresh,
@@ -14,8 +15,14 @@ from research_digest.profiler import (
 
 DRAFT = ProfileDraft(
     summary="ACT imitation learning on a 6-DoF arm.",
+    mission="Autonomous pick-and-place on a production line.",
+    progress="Training loop works; deployment has not started.",
     current_focus=["chunk stability"],
     pain_points=["slow sampling in act_head.py"],
+    components=[
+        ComponentArea(name="policy", status="in-progress", needs="faster action sampling")
+    ],
+    next_steps=["deploy the policy on the real arm"],
     stack=["PyTorch"],
     keywords=["action chunking"],
     cross_domain_hints=["consistency models"],
@@ -54,6 +61,40 @@ def test_build_profile(fake_backend_factory):
     user_msg = backend.calls[0]["user"]
     assert "# Robo" in user_msg
     assert "arm" in user_msg
+
+
+def test_profile_system_demands_inferred_mission_and_progress_arc():
+    # (a) infer the mission even when no README states it
+    assert "even when no README states it" in PROFILE_SYSTEM
+    assert "go beyond the team's own seed description" in PROFILE_SYSTEM
+    # (b) narrate the progress arc
+    assert "what is already built and working" in PROFILE_SYSTEM
+    assert "what has not been started" in PROFILE_SYSTEM
+
+
+def test_profile_system_demands_pillar_decomposition_with_status_and_needs():
+    # (c) decompose the mission into required pillars, including absent ones,
+    # with the canonical assembly-line VLA illustration
+    assert "technical pillars it REQUIRES" in PROFILE_SYSTEM
+    assert "pillars the mission implies but the repos have barely touched or not started" in PROFILE_SYSTEM
+    assert "vision-language-action models for robotic arms on assembly lines" in PROFILE_SYSTEM
+    assert "mature, in-progress, struggling, not-started" in PROFILE_SYSTEM
+    assert "phrased so a research paper could be matched against it" in PROFILE_SYSTEM
+
+
+def test_profile_system_demands_next_steps_from_trajectory():
+    # (d) recent commits/PRs = direction of motion -> inferred next steps
+    assert "direction of motion" in PROFILE_SYSTEM
+    assert "near-term next moves" in PROFILE_SYSTEM
+    # evidence grounding stays intact
+    assert "cite file paths or issue numbers when visible" in PROFILE_SYSTEM
+
+
+def test_build_profile_sends_profile_system(fake_backend_factory):
+    backend = fake_backend_factory([DRAFT])
+    cfg = Config.model_validate({"project": {"name": "robo"}})
+    build_profile(backend, cfg, SIGNALS)
+    assert backend.calls[0]["system"] is PROFILE_SYSTEM
 
 
 def test_profile_cache_roundtrip(tmp_path):
@@ -213,3 +254,30 @@ def test_legacy_cache_still_used_when_no_repos_configured(tmp_path, fake_backend
     got = get_profile(backend, cfg, loader)
     assert got.summary == DRAFT.summary
     assert got.repos == []
+
+
+def _write_pre_roadmap_profile(state_dir):
+    # A cache written before the profile grew mission/progress/components/
+    # next_steps. It must fail validation and count as no-cache, not crash.
+    profile = ProjectProfile(
+        **DRAFT.model_dump(), generated_at=datetime.now(timezone.utc), sources=["x"]
+    )
+    data = json.loads(profile.model_dump_json())
+    for field in ("mission", "progress", "components", "next_steps"):
+        del data[field]
+    (state_dir / "profile.json").write_text(json.dumps(data))
+
+
+def test_pre_roadmap_cache_is_treated_as_no_cache(tmp_path):
+    _write_pre_roadmap_profile(tmp_path)
+    assert load_cached_profile(tmp_path) is None
+
+
+def test_get_profile_rebuilds_pre_roadmap_cache(tmp_path, fake_backend_factory):
+    cfg = Config.model_validate({"state_dir": str(tmp_path)})
+    _write_pre_roadmap_profile(tmp_path)
+    backend = fake_backend_factory([DRAFT])
+    got = get_profile(backend, cfg, lambda: SIGNALS)
+    assert backend.calls  # rebuilt via the LLM, not served from the old cache
+    assert got.mission == DRAFT.mission
+    assert load_cached_profile(tmp_path).mission == DRAFT.mission

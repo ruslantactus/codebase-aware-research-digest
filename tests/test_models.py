@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 
 from research_digest.models import (
+    ComponentArea,
     Digest,
     DigestItem,
     PaperAssessment,
@@ -8,26 +9,64 @@ from research_digest.models import (
 )
 
 
-def test_assessment_total_score():
-    a = PaperAssessment(include=True, relevance=8, actionability=7, impact_vs_effort=6)
-    assert a.total_score == 21
-
-
-def test_profile_compact_mentions_focus_and_pain():
-    p = ProjectProfile(
+def _profile(**kwargs):
+    defaults = dict(
         summary="ACT-style imitation learning on a 6-DoF arm.",
+        mission="Autonomous assembly-line manipulation with VLA policies.",
+        progress="Policy training is solid; perception is mid-flight; sim-to-real untouched.",
         current_focus=["action-chunk stability"],
         pain_points=["slow inference in policy/act_head.py"],
+        components=[
+            ComponentArea(
+                name="perception",
+                status="in-progress",
+                needs="robust 6-DoF pose estimation under occlusion",
+            ),
+            ComponentArea(
+                name="sim-to-real",
+                status="not-started",
+                needs="domain randomization recipes for contact-rich tasks",
+            ),
+        ],
+        next_steps=["stand up a sim-to-real pipeline"],
         stack=["PyTorch"],
         keywords=["action chunking"],
         cross_domain_hints=["consistency models"],
         generated_at=datetime(2026, 7, 5, tzinfo=timezone.utc),
         sources=["https://github.com/x/y"],
     )
-    text = p.compact()
+    defaults.update(kwargs)
+    return ProjectProfile(**defaults)
+
+
+def test_assessment_total_score():
+    a = PaperAssessment(include=True, relevance=8, actionability=7, impact_vs_effort=6)
+    assert a.total_score == 21
+
+
+def test_component_area_holds_status_and_needs():
+    c = ComponentArea(name="safety", status="not-started", needs="collision avoidance guarantees")
+    assert c.name == "safety"
+    assert c.status == "not-started"
+    assert c.needs == "collision avoidance guarantees"
+
+
+def test_profile_compact_mentions_focus_and_pain():
+    text = _profile().compact()
     assert "action-chunk stability" in text
     assert "slow inference in policy/act_head.py" in text
     assert "consistency models" in text
+
+
+def test_profile_compact_renders_mission_progress_components_next_steps():
+    text = _profile().compact()
+    assert "Mission: Autonomous assembly-line manipulation with VLA policies." in text
+    assert "Progress: Policy training is solid" in text
+    # components render one line each: "name [status]: needs"
+    assert "- perception [in-progress]: robust 6-DoF pose estimation under occlusion" in text
+    assert "- sim-to-real [not-started]: domain randomization recipes for contact-rich tasks" in text
+    assert "Inferred next steps:" in text
+    assert "- stand up a sim-to-real pipeline" in text
 
 
 def test_paper_roundtrip(make_paper):

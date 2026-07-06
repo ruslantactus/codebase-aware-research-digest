@@ -13,8 +13,15 @@ from research_digest.profiler import save_profile
 
 PROFILE_FIELDS = dict(
     summary="ACT imitation learning.",
+    mission="Assembly-line manipulation with VLA policies.",
+    progress="Policy training works; sim-to-real not started.",
     current_focus=["chunk stability"],
     pain_points=["slow sampling"],
+    components=[
+        dict(name="sim-to-real", status="not-started",
+             needs="domain randomization for contact-rich tasks")
+    ],
+    next_steps=["stand up a sim-to-real pipeline"],
     stack=["PyTorch"],
     keywords=["action chunking"],
     cross_domain_hints=["consistency models"],

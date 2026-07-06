@@ -43,12 +43,24 @@ class RepoSignals(BaseModel):
     tree: list[str] = Field(default_factory=list)
 
 
+class ComponentArea(BaseModel):
+    """One technical pillar the project's mission requires."""
+
+    name: str
+    status: str  # mature / in-progress / struggling / not-started (via prompt, not enum)
+    needs: str  # what would concretely advance this pillar, phrased for paper-matching
+
+
 class ProfileDraft(BaseModel):
     """The LLM-generated portion of the project profile."""
 
     summary: str
+    mission: str  # the end goal and why the project exists, inferred from all signals
+    progress: str  # what is built, what is mid-flight, overall maturity
     current_focus: list[str] = Field(default_factory=list)
     pain_points: list[str] = Field(default_factory=list)
+    components: list[ComponentArea] = Field(default_factory=list)
+    next_steps: list[str] = Field(default_factory=list)
     stack: list[str] = Field(default_factory=list)
     keywords: list[str] = Field(default_factory=list)
     cross_domain_hints: list[str] = Field(default_factory=list)
@@ -63,11 +75,23 @@ class ProjectProfile(ProfileDraft):
 
     def compact(self) -> str:
         """Plain-text form injected into triage/analysis prompts."""
-        lines = [f"Summary: {self.summary}", "", "Current focus:"]
+        lines = [
+            f"Summary: {self.summary}",
+            f"Mission: {self.mission}",
+            f"Progress: {self.progress}",
+            "",
+            "Current focus:",
+        ]
         lines += [f"- {f}" for f in self.current_focus]
         lines.append("")
         lines.append("Pain points:")
         lines += [f"- {p}" for p in self.pain_points]
+        lines.append("")
+        lines.append("Component areas the mission requires:")
+        lines += [f"- {c.name} [{c.status}]: {c.needs}" for c in self.components]
+        lines.append("")
+        lines.append("Inferred next steps:")
+        lines += [f"- {s}" for s in self.next_steps]
         lines.append("")
         lines.append(f"Stack: {', '.join(self.stack)}")
         lines.append(f"Keywords: {', '.join(self.keywords)}")

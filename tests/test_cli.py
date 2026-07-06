@@ -7,7 +7,7 @@ import requests
 
 import research_digest.cli as cli
 from research_digest.memory import Memory
-from research_digest.models import ProfileDraft, ProjectProfile, RepoSignals
+from research_digest.models import ComponentArea, ProfileDraft, ProjectProfile, RepoSignals
 from research_digest.profiler import load_cached_profile, save_profile
 
 
@@ -219,12 +219,19 @@ def test_network_error_is_friendly(tmp_path, monkeypatch, capsys):
     assert "Traceback" not in err
 
 
-DRAFT = ProfileDraft(summary="fresh rebuild", keywords=["action chunking"])
+DRAFT = ProfileDraft(
+    summary="fresh rebuild",
+    mission="ship the arm",
+    progress="halfway there",
+    keywords=["action chunking"],
+)
 
 
 def _write_profile(state_dir, generated_at):
     profile = ProjectProfile(
-        **ProfileDraft(summary="cached").model_dump(),
+        **ProfileDraft(
+            summary="cached", mission="cached mission", progress="cached progress"
+        ).model_dump(),
         generated_at=generated_at,
         sources=["x"],
     )
@@ -259,6 +266,48 @@ def test_profile_uses_fresh_cache_without_backend(tmp_path, monkeypatch, capsys)
     monkeypatch.setattr(cli.llm, "get_backend", no_backend)
     assert cli.main(["profile"]) == 0
     assert "cached" in capsys.readouterr().out
+
+
+def test_profile_output_shows_roadmap_sections(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config.yaml").write_text("project:\n  name: x\n")
+    profile = ProjectProfile(
+        summary="ACT on a 6-DoF arm",
+        mission="Assembly-line manipulation with VLA policies",
+        progress="Policy training works; sim-to-real not started",
+        current_focus=["chunk stability"],
+        pain_points=["slow sampling"],
+        components=[
+            ComponentArea(
+                name="sim-to-real", status="not-started",
+                needs="domain randomization recipes",
+            )
+        ],
+        next_steps=["stand up a sim-to-real pipeline"],
+        stack=["PyTorch"],
+        keywords=["action chunking"],
+        cross_domain_hints=["consistency models"],
+        generated_at=datetime.now(timezone.utc),
+        sources=["x"],
+    )
+    save_profile(profile, ".digest_state")
+    monkeypatch.setattr(
+        cli.llm, "get_backend",
+        lambda config: pytest.fail("fresh cache must not create a backend"),
+    )
+    assert cli.main(["profile"]) == 0
+    out = capsys.readouterr().out
+    assert "Mission: Assembly-line manipulation with VLA policies" in out
+    assert "Progress: Policy training works; sim-to-real not started" in out
+    assert "Components:" in out
+    assert "sim-to-real [not-started]: domain randomization recipes" in out
+    assert "Next steps:" in out
+    assert "stand up a sim-to-real pipeline" in out
+    # existing sections still follow
+    assert "Summary: ACT on a 6-DoF arm" in out
+    assert "Current focus:" in out
+    assert "Pain points:" in out
+    assert "Stack: PyTorch" in out
 
 
 def test_missing_credentials_is_friendly_error(tmp_path, monkeypatch, capsys):
