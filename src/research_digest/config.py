@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Literal, Optional, Union
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 
 class ConfigError(ValueError):
@@ -55,6 +56,28 @@ class ProfileConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     max_age_hours: int = 24
+    # Run `git fetch` + fast-forward on local repos before reading them, so
+    # the profile reflects origin. Never touches uncommitted work; fails soft.
+    pull_repos: bool = False
+
+
+class ScheduleConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # 24-hour local time ("HH:MM"). When set, `research-digest ui` runs the
+    # launch project's digest daily at (or, catching up, after) this time.
+    daily_at: Optional[str] = None
+
+    @field_validator("daily_at")
+    @classmethod
+    def _validate_daily_at(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return value
+        if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value):
+            raise ValueError(
+                f'must be a 24-hour "HH:MM" time such as "07:30", got {value!r}'
+            )
+        return value
 
 
 class EmailConfig(BaseModel):
@@ -96,6 +119,7 @@ class Config(BaseModel):
     filter: FilterConfig = Field(default_factory=FilterConfig)
     models: ModelsConfig = Field(default_factory=ModelsConfig)
     profile: ProfileConfig = Field(default_factory=ProfileConfig)
+    schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
     delivery: DeliveryConfig = Field(default_factory=DeliveryConfig)
     state_dir: str = ".digest_state"
 

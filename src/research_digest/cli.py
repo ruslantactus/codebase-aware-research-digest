@@ -70,7 +70,9 @@ def cmd_profile(args) -> int:
         profile = get_profile(
             backend,
             config,
-            lambda: read_repos(config.repos, config.github_token()),
+            lambda: read_repos(
+                config.repos, config.github_token(), pull=config.profile.pull_repos
+            ),
             force_refresh=args.refresh,
         )
     print(_render_profile(profile))

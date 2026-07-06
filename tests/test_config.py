@@ -86,6 +86,44 @@ def test_models_backend_rejects_unknown_value(tmp_path):
         load_config(p)
 
 
+def test_profile_pull_repos_defaults_off_and_parses(tmp_path):
+    p = tmp_path / "config.yaml"
+    p.write_text("project:\n  name: robo\n")
+    assert load_config(p).profile.pull_repos is False
+    p.write_text("profile:\n  pull_repos: true\n")
+    assert load_config(p).profile.pull_repos is True
+
+
+def test_schedule_defaults_to_no_daily_time(tmp_path):
+    p = tmp_path / "config.yaml"
+    p.write_text("project:\n  name: robo\n")
+    assert load_config(p).schedule.daily_at is None
+
+
+def test_schedule_daily_at_accepts_24h_times(tmp_path):
+    p = tmp_path / "config.yaml"
+    for good in ["00:00", "07:30", "23:59"]:
+        p.write_text(f'schedule:\n  daily_at: "{good}"\n')
+        assert load_config(p).schedule.daily_at == good
+
+
+@pytest.mark.parametrize(
+    "bad", ["7:30pm", "25:00", "7:30", "0730", "07:60", "seven thirty", ""]
+)
+def test_schedule_daily_at_rejects_non_hhmm(tmp_path, bad):
+    p = tmp_path / "config.yaml"
+    p.write_text(f'schedule:\n  daily_at: "{bad}"\n')
+    with pytest.raises(ConfigError, match="schedule.daily_at"):
+        load_config(p)
+
+
+def test_unknown_schedule_key_raises_config_error(tmp_path):
+    p = tmp_path / "config.yaml"
+    p.write_text("schedule:\n  daily: '07:30'\n")
+    with pytest.raises(ConfigError, match="schedule.daily"):
+        load_config(p)
+
+
 def test_missing_file_raises(tmp_path):
     with pytest.raises(FileNotFoundError):
         load_config(tmp_path / "nope.yaml")

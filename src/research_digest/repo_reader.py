@@ -302,6 +302,73 @@ def _read_github(url: str, token: Optional[str], session=None) -> RepoSignals:
 
 # ----------------------------------------------------------------- Local ----
 
+FETCH_TIMEOUT = 90  # seconds; a hung remote must not stall the whole run
+
+
+def _run_git(path: Path, *args: str, timeout: int = 15, env: Optional[dict] = None):
+    """subprocess.run a git command in `path`; None on OSError/timeout."""
+    try:
+        return subprocess.run(
+            ["git", "-C", str(path), *args],
+            capture_output=True, encoding="utf-8", errors="replace",
+            timeout=timeout, env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _update_local_repo(path: Path) -> Optional[str]:
+    """Fetch and fast-forward a local checkout when — and only when — that is
+    safe. Returns a one-line status, or None when `path` is not a git repo.
+
+    The working copy is sacred: the merge runs only if the tree is clean, an
+    upstream is configured, and HEAD is strictly behind it (a pure fast-
+    forward). Anything else — dirty tree, diverged branch, offline fetch,
+    missing upstream — logs one warning and leaves the checkout untouched;
+    the caller reads it as-is. No failure here is ever fatal.
+    """
+    if not (path / ".git").exists():
+        return None
+
+    # Never prompt: an auth-gated or unreachable remote should fail fast,
+    # not hang a scheduled run on a hidden credentials/hostkey question.
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_SSH_COMMAND"] = "ssh -oBatchMode=yes -oConnectTimeout=15"
+    fetched = _run_git(path, "fetch", "--quiet", timeout=FETCH_TIMEOUT, env=env)
+    if fetched is None or fetched.returncode != 0:
+        log.warning(
+            "%s: git fetch failed (offline?) — reading the current checkout as-is",
+            path.name,
+        )
+        return "fetch failed"
+
+    upstream = _run_git(path, "rev-parse", "--abbrev-ref", "@{u}")
+    if upstream is None or upstream.returncode != 0:
+        log.warning("%s: no upstream branch — reading the checkout as-is", path.name)
+        return "no upstream"
+
+    status = _run_git(path, "status", "--porcelain")
+    clean = status is not None and status.returncode == 0 and not status.stdout.strip()
+    ancestor = _run_git(path, "merge-base", "--is-ancestor", "HEAD", "@{u}")
+    fast_forwardable = ancestor is not None and ancestor.returncode == 0
+    if not (clean and fast_forwardable):
+        behind = _run_git(path, "rev-list", "--count", "HEAD..@{u}")
+        count = behind.stdout.strip() if behind and behind.returncode == 0 else "?"
+        log.warning(
+            "%s: local changes/diverged — reading as-is (%s commits behind origin)",
+            path.name, count,
+        )
+        return f"not fast-forwarded ({count} commits behind)"
+
+    merged = _run_git(path, "merge", "--ff-only", "--quiet", "@{u}")
+    if merged is None or merged.returncode != 0:
+        log.warning("%s: fast-forward failed — reading the checkout as-is", path.name)
+        return "fast-forward failed"
+    log.info("%s: fast-forwarded to upstream", path.name)
+    return "updated"
+
+
 def _git_log(path: Path) -> list[str]:
     try:
         res = subprocess.run(
@@ -336,10 +403,13 @@ def _walk_tree(root: Path) -> list[str]:
     return [rel for _, rel in entries[: MAX_TREE * 3]]
 
 
-def _read_local(source: str) -> RepoSignals:
+def _read_local(source: str, pull: bool = False) -> RepoSignals:
     root = Path(source).expanduser().resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"Local repo path not found: {source}")
+
+    if pull:
+        _update_local_repo(root)
 
     rel_paths = _walk_tree(root)
 
@@ -415,17 +485,26 @@ def _read_local(source: str) -> RepoSignals:
 
 # ------------------------------------------------------------------ API -----
 
-def read_repo(source: str, github_token: Optional[str] = None, session=None) -> RepoSignals:
+def read_repo(
+    source: str,
+    github_token: Optional[str] = None,
+    session=None,
+    pull: bool = False,
+) -> RepoSignals:
     if source.startswith(("http://", "https://", "git@")):
         return _read_github(source, github_token, session=session)
-    return _read_local(source)
+    return _read_local(source, pull=pull)
 
 
-def read_repos(sources: list[str], github_token: Optional[str] = None) -> list[RepoSignals]:
+def read_repos(
+    sources: list[str],
+    github_token: Optional[str] = None,
+    pull: bool = False,
+) -> list[RepoSignals]:
     out: list[RepoSignals] = []
     for source in sources:
         try:
-            out.append(read_repo(source, github_token))
+            out.append(read_repo(source, github_token, pull=pull))
         except Exception as exc:
             log.warning("Skipping repo %s: %s", source, exc)
     return out

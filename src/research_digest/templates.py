@@ -53,6 +53,18 @@ models:
 
 profile:
   max_age_hours: 24     # rebuild the project profile when older than this
+  # Run `git fetch` and fast-forward local repos before reading them, so the
+  # profile reflects what's on origin. Fast-forward only: uncommitted work is
+  # never touched — a dirty tree or diverged branch is read as-is (with a
+  # warning), and an offline/failed fetch falls back to the current checkout.
+  pull_repos: false
+
+# Optional in-app scheduler: with a time set, `research-digest ui` runs this
+# project's digest daily at that time (24-hour local "HH:MM") while the
+# server is up — and catches up on late starts (server started at 09:00 with
+# daily_at 07:30 runs immediately if today's digest is missing).
+# schedule:
+#   daily_at: "07:30"
 
 delivery:
   output_dir: digests

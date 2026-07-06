@@ -15,6 +15,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal, Optional
@@ -38,6 +39,8 @@ from .repo_reader import read_repos
 from .templates import CONFIG_TEMPLATE
 
 STATIC_DIR = Path(__file__).parent / "static"
+
+log = logging.getLogger(__name__)
 
 # The exception families cli.main() turns into one-line messages; background
 # jobs report the same families as "error: …" instead of dying silently.
@@ -243,6 +246,85 @@ def _run_captured(state: RunState, job) -> None:
             state.usage = _usage_since(state.usage_start)
 
 
+# --- in-app daily scheduler ------------------------------------------------------
+
+SCHEDULER_TICK_SECONDS = 60
+
+
+def _ran_today(config: Config, today) -> bool:
+    """True when any digest for `today` already exists in the output dir."""
+    out = Path(config.delivery.output_dir)
+    if not out.exists():
+        return False
+    prefix = today.isoformat()
+    return any(p.stem.startswith(prefix) for p in out.glob("*.md"))
+
+
+class DailyScheduler:
+    """Runs the launch project's digest once a day at schedule.daily_at.
+
+    A daemon thread re-evaluates roughly every minute, but the decision lives
+    in tick() so tests drive it directly with an injected clock and trigger.
+    Catch-up is deliberate: any tick at-or-after today's daily_at fires when
+    today has no digest yet, so a server started at 09:00 with daily_at 07:30
+    runs immediately. "Ran today" is derived from the digest files on disk
+    (restart-proof), plus an in-memory mark after a fire so an in-flight run
+    that hasn't written its file yet is not re-triggered.
+    """
+
+    def __init__(self, config_path: Path, trigger) -> None:
+        self.config_path = Path(config_path)
+        self.trigger = trigger  # () -> bool; False when the run slot is busy
+        self.fired_on = None  # date of the last scheduler-started run
+        self.warned_on = None  # date of the last missing-consent warning
+        self._thread: Optional[threading.Thread] = None
+
+    def tick(self, now: Optional[datetime] = None) -> bool:
+        """One scheduler evaluation; True when a run was started."""
+        now = now if now is not None else datetime.now()  # wall clock, local
+        config = load_config(self.config_path)
+        daily_at = config.schedule.daily_at
+        if not daily_at:
+            return False
+        hour, minute = (int(part) for part in daily_at.split(":"))
+        if now < now.replace(hour=hour, minute=minute, second=0, microsecond=0):
+            return False
+        today = now.date()
+        if self.fired_on == today or _ran_today(config, today):
+            return False
+        if not llm.has_consent() and llm.would_use_claude_code(config):
+            if self.warned_on != today:  # once per day, not once per minute
+                self.warned_on = today
+                log.warning(
+                    "Scheduled run for %s skipped: consent to use the Claude Code "
+                    "login has not been granted — run `research-digest consent` "
+                    "or use the UI's consent dialog",
+                    config.project.name,
+                )
+            return False
+        if not self.trigger():
+            return False  # run slot busy — retry on the next tick
+        self.fired_on = today
+        return True
+
+    def start(self) -> None:
+        """Start the daemon thread; a no-op when it is already running."""
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(
+            target=self._loop, name="daily-scheduler", daemon=True
+        )
+        self._thread.start()
+
+    def _loop(self) -> None:
+        while True:
+            try:
+                self.tick()
+            except Exception:  # a broken tick must never kill the scheduler
+                log.exception("Scheduler tick failed; retrying next tick")
+            time.sleep(SCHEDULER_TICK_SECONDS)
+
+
 # --- request/response bodies ---------------------------------------------------
 
 
@@ -374,14 +456,17 @@ def _timeline_days(config: Config) -> list[dict]:
 # --- app factory ----------------------------------------------------------------
 
 
-def create_app(config_path: Path) -> FastAPI:
+def create_app(config_path: Path, start_scheduler: bool = True) -> FastAPI:
+    """Build the app. start_scheduler=False skips the daily-scheduler thread
+    (tests exercise DailyScheduler.tick directly instead)."""
     config_path = Path(config_path)
     app = FastAPI(title="research-digest", docs_url=None, redoc_url=None)
 
     # Make sure the launch project is registered. When its name is already
     # registered pointing at a different path, the registry is left alone and
     # the launch entry is authoritative for that name at runtime.
-    launch_name = load_config(config_path).project.name
+    launch_config = load_config(config_path)
+    launch_name = launch_config.project.name
     registry = _read_registry()
     if not any(entry.get("name") == launch_name for entry in registry):
         registry.append({"name": launch_name, "config_path": str(config_path)})
@@ -405,6 +490,14 @@ def create_app(config_path: Path) -> FastAPI:
 
     # -- read-side API ----------------------------------------------------
 
+    def _schedule_status() -> dict:
+        """The launch project's schedule, re-read so config edits show up."""
+        config = load_config(config_path)
+        return {
+            "daily_at": config.schedule.daily_at,
+            "ran_today": _ran_today(config, datetime.now().date()),
+        }
+
     @app.get("/api/status")
     def api_status(project: Optional[str] = None):
         config = _config(project)
@@ -421,6 +514,7 @@ def create_app(config_path: Path) -> FastAPI:
                 profile
                 and is_fresh(profile, config.profile.max_age_hours, config.repos)
             ),
+            "schedule": _schedule_status(),
         }
 
     @app.get("/api/digests")
@@ -565,23 +659,31 @@ def create_app(config_path: Path) -> FastAPI:
 
     # -- background jobs ---------------------------------------------------
 
-    @app.post("/api/run")
-    def api_run(body: Optional[RunRequest] = None, project: Optional[str] = None):
-        refresh_profile = body.refresh_profile if body else False
-        run_config_path = _resolve_config_path(project)
-        run_config = load_config(run_config_path)
-        project_name = run_config.project.name
-        blocked = _consent_blocked(run_config)
-        if blocked is not None:
-            return blocked
+    def _start_pipeline_run(
+        run_config_path: Path, project_name: str, refresh_profile: bool = False
+    ) -> bool:
+        """Kick off a pipeline run in the shared slot; False when it's busy.
+        Shared by POST /api/run and the daily scheduler."""
 
         def job() -> str:
             config = load_config(run_config_path)
             path = run_pipeline(config, refresh_profile=refresh_profile)
             return f"ok: {path}" if path else "ok: no digest written"
 
-        if not RUN_STATE.start(
+        return RUN_STATE.start(
             "digest-run", lambda: _run_captured(RUN_STATE, job), project=project_name
+        )
+
+    @app.post("/api/run")
+    def api_run(body: Optional[RunRequest] = None, project: Optional[str] = None):
+        refresh_profile = body.refresh_profile if body else False
+        run_config_path = _resolve_config_path(project)
+        run_config = load_config(run_config_path)
+        blocked = _consent_blocked(run_config)
+        if blocked is not None:
+            return blocked
+        if not _start_pipeline_run(
+            run_config_path, run_config.project.name, refresh_profile
         ):
             return JSONResponse(status_code=409, content={"error": "run in progress"})
         return JSONResponse(status_code=202, content={"started": True})
@@ -601,7 +703,9 @@ def create_app(config_path: Path) -> FastAPI:
             get_profile(
                 backend,
                 config,
-                lambda: read_repos(config.repos, config.github_token()),
+                lambda: read_repos(
+                    config.repos, config.github_token(), pull=config.profile.pull_repos
+                ),
                 force_refresh=True,
             )
             return "ok: profile rebuilt"
@@ -674,4 +778,14 @@ def create_app(config_path: Path) -> FastAPI:
 
     # check_dir=False: the static dir may not exist yet; requests 404 until it does.
     app.mount("/static", StaticFiles(directory=STATIC_DIR, check_dir=False), name="static")
+
+    # -- daily scheduler (launch project only) --------------------------------
+    # The consent gate is enforced inside tick(); a missing consent logs one
+    # warning per day instead of running.
+    scheduler = DailyScheduler(
+        config_path, trigger=lambda: _start_pipeline_run(config_path, launch_name)
+    )
+    app.state.scheduler = scheduler
+    if start_scheduler and launch_config.schedule.daily_at:
+        scheduler.start()
     return app

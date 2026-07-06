@@ -134,7 +134,9 @@ def run_pipeline(
     profile = get_profile(
         backend,
         config,
-        lambda: read_repos(config.repos, config.github_token()),
+        lambda: read_repos(
+            config.repos, config.github_token(), pull=config.profile.pull_repos
+        ),
         force_refresh=refresh_profile,
     )
 

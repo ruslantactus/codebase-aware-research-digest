@@ -520,6 +520,175 @@ def test_local_tree_cap_keeps_shallow_files(tmp_path, monkeypatch):
     assert "pyproject.toml" in signals.manifests
 
 
+# --- pull-before-read (profile.pull_repos) ----------------------------------
+
+
+class FakeGit:
+    """Fakes subprocess.run for git, recording argv and serving canned
+    results keyed by the git subcommand (argv[3], after `git -C <path>`).
+    A queued Exception is raised instead (e.g. TimeoutExpired)."""
+
+    def __init__(self, overrides=None):
+        self.calls = []  # (argv, kwargs) per invocation
+        self.results = {
+            "fetch": SimpleNamespace(returncode=0, stdout="", stderr=""),
+            "rev-parse": SimpleNamespace(returncode=0, stdout="origin/main\n", stderr=""),
+            "status": SimpleNamespace(returncode=0, stdout="", stderr=""),
+            "merge-base": SimpleNamespace(returncode=0, stdout="", stderr=""),
+            "merge": SimpleNamespace(returncode=0, stdout="", stderr=""),
+            "rev-list": SimpleNamespace(returncode=0, stdout="3\n", stderr=""),
+            "log": SimpleNamespace(
+                returncode=0, stdout="abc1234 2026-07-01 fix sampler\n", stderr=""
+            ),
+        }
+        self.results.update(overrides or {})
+
+    def __call__(self, cmd, **kwargs):
+        assert cmd[:2] == ["git", "-C"], f"unexpected subprocess call: {cmd}"
+        self.calls.append((cmd, kwargs))
+        result = self.results[cmd[3]]
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    @property
+    def subcommands(self):
+        return [cmd[3] for cmd, _ in self.calls]
+
+
+def _git_repo(tmp_path):
+    (tmp_path / "README.md").write_text("# Local project\n")
+    (tmp_path / ".git").mkdir()
+    return tmp_path
+
+
+def test_pull_disabled_runs_no_git_beyond_log(tmp_path, monkeypatch):
+    _git_repo(tmp_path)
+    git = FakeGit()
+    monkeypatch.setattr(subprocess, "run", git)
+    read_repo(str(tmp_path), pull=False)
+    assert git.subcommands == ["log"]
+
+
+def test_pull_clean_and_behind_fetches_then_fast_forwards(tmp_path, monkeypatch, caplog):
+    _git_repo(tmp_path)
+    git = FakeGit()
+    monkeypatch.setattr(subprocess, "run", git)
+    with caplog.at_level(logging.WARNING):
+        signals = read_repo(str(tmp_path), pull=True)
+    assert git.subcommands == [
+        "fetch", "rev-parse", "status", "merge-base", "merge", "log"
+    ]
+    fetch_cmd, fetch_kwargs = git.calls[0]
+    assert fetch_cmd[3:] == ["fetch", "--quiet"]
+    assert fetch_kwargs["timeout"] == 90
+    assert fetch_kwargs["env"]["GIT_TERMINAL_PROMPT"] == "0"
+    assert "BatchMode=yes" in fetch_kwargs["env"]["GIT_SSH_COMMAND"]
+    assert git.calls[1][0][3:] == ["rev-parse", "--abbrev-ref", "@{u}"]
+    assert git.calls[2][0][3:] == ["status", "--porcelain"]
+    assert git.calls[3][0][3:] == ["merge-base", "--is-ancestor", "HEAD", "@{u}"]
+    assert git.calls[4][0][3:] == ["merge", "--ff-only", "--quiet", "@{u}"]
+    assert caplog.text == ""  # nothing to warn about
+    # the normal read proceeded afterwards
+    assert any("fix sampler" in c for c in signals.recent_commits)
+    assert "Local project" in signals.readme
+
+
+def test_pull_dirty_tree_fetches_but_never_merges(tmp_path, monkeypatch, caplog):
+    _git_repo(tmp_path)
+    git = FakeGit(
+        {"status": SimpleNamespace(returncode=0, stdout=" M train.py\n", stderr="")}
+    )
+    monkeypatch.setattr(subprocess, "run", git)
+    with caplog.at_level(logging.WARNING):
+        signals = read_repo(str(tmp_path), pull=True)
+    assert "merge" not in git.subcommands
+    assert git.subcommands == [
+        "fetch", "rev-parse", "status", "merge-base", "rev-list", "log"
+    ]
+    assert "reading as-is" in caplog.text
+    assert "3 commits behind" in caplog.text
+    assert "Local project" in signals.readme  # read proceeds on the checkout
+
+
+def test_pull_diverged_history_never_merges(tmp_path, monkeypatch, caplog):
+    _git_repo(tmp_path)
+    git = FakeGit(
+        {"merge-base": SimpleNamespace(returncode=1, stdout="", stderr="")}
+    )
+    monkeypatch.setattr(subprocess, "run", git)
+    with caplog.at_level(logging.WARNING):
+        read_repo(str(tmp_path), pull=True)
+    assert "merge" not in git.subcommands
+    assert "rev-list" in git.subcommands
+    assert "3 commits behind" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "fetch_result",
+    [
+        SimpleNamespace(returncode=128, stdout="", stderr="could not resolve host"),
+        subprocess.TimeoutExpired(cmd="git fetch", timeout=90),
+    ],
+    ids=["failure", "timeout"],
+)
+def test_pull_fetch_failure_warns_and_reads_as_is(
+    tmp_path, monkeypatch, caplog, fetch_result
+):
+    _git_repo(tmp_path)
+    git = FakeGit({"fetch": fetch_result})
+    monkeypatch.setattr(subprocess, "run", git)
+    with caplog.at_level(logging.WARNING):
+        signals = read_repo(str(tmp_path), pull=True)
+    assert git.subcommands == ["fetch", "log"]  # nothing after the failed fetch
+    assert "fetch failed" in caplog.text
+    assert "Local project" in signals.readme
+
+
+def test_pull_without_upstream_warns_and_skips_merge(tmp_path, monkeypatch, caplog):
+    _git_repo(tmp_path)
+    git = FakeGit(
+        {"rev-parse": SimpleNamespace(returncode=128, stdout="", stderr="no upstream")}
+    )
+    monkeypatch.setattr(subprocess, "run", git)
+    with caplog.at_level(logging.WARNING):
+        read_repo(str(tmp_path), pull=True)
+    assert git.subcommands == ["fetch", "rev-parse", "log"]
+    assert "no upstream" in caplog.text
+
+
+def test_pull_non_git_dir_skipped_silently(tmp_path, monkeypatch, caplog):
+    (tmp_path / "README.md").write_text("# no vcs here\n")
+    git = FakeGit()
+    monkeypatch.setattr(subprocess, "run", git)
+    with caplog.at_level(logging.WARNING):
+        read_repo(str(tmp_path), pull=True)
+    assert git.subcommands == ["log"]  # only the pre-existing history read
+    assert caplog.text == ""
+
+
+def test_pull_github_url_never_touches_git(monkeypatch):
+    def boom(*args, **kwargs):
+        raise AssertionError("subprocess.run must not run for GitHub URLs")
+
+    monkeypatch.setattr(subprocess, "run", boom)
+    signals = read_repo(
+        "https://github.com/o/r", session=FakeGithubSession(), pull=True
+    )
+    assert signals.name == "o/r"
+
+
+def test_read_repos_threads_pull_flag(tmp_path, monkeypatch):
+    _git_repo(tmp_path)
+    git = FakeGit()
+    monkeypatch.setattr(subprocess, "run", git)
+    read_repos([str(tmp_path)], pull=True)
+    assert git.subcommands[0] == "fetch"
+    git.calls.clear()
+    read_repos([str(tmp_path)])  # default stays off
+    assert git.subcommands == ["log"]
+
+
 def test_git_log_decodes_with_replace(tmp_path, monkeypatch):
     captured = {}
 

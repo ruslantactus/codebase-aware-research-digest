@@ -177,12 +177,40 @@ the `api` backend a typical day is a handful of Opus calls.
 
 ## Scheduling
 
-`research-digest schedule` prints a ready-to-paste crontab line and a macOS
-LaunchAgent plist. Point it at the morning hour you want the digest waiting
-in `digests/`. Scheduled jobs run as your user, so the `claude-code` backend
-finds the same login your terminal uses — but cron and launchd start with a
-minimal `PATH` that usually lacks the `claude` binary, so `schedule` embeds
-its directory into the printed lines automatically when it can find it.
+The built-in scheduler is the easiest way to get a daily digest. Set a time
+in `config.yaml`:
+
+```yaml
+schedule:
+  daily_at: "07:30"   # 24-hour local time
+```
+
+and keep `research-digest ui` running. The server checks about once a minute
+and runs the digest for the project it was launched with at — or, crucially,
+*after* — the configured time: if the laptop was asleep (or the server was
+down) at 07:30, the digest runs as soon as the server is up again and sees
+that today's digest is missing. Scheduled runs share the UI's single run
+slot, so nothing fires while another run or profile rebuild is in progress,
+and they appear in the same timeline and live log as the "Run today's
+digest" button. On the `claude-code` backend the one-time consent
+(`research-digest consent`, or the UI's dialog) must already be granted;
+otherwise the scheduler logs a warning and skips that day.
+
+### True unattended runs (optional)
+
+`research-digest schedule` still prints a ready-to-paste crontab line and a
+macOS LaunchAgent plist for running with no UI server at all. Two macOS
+caveats:
+
+- **TCC file access.** macOS blocks background agents (cron/launchd) from
+  reading `~/Desktop` and `~/Documents`. If your project or repos live
+  there, grant **Full Disk Access** to the Python interpreter that runs
+  `research-digest` (System Settings → Privacy & Security → Full Disk
+  Access) — a one-time, manual step. The in-app scheduler above needs none
+  of this, because the UI server runs as a normal foreground app.
+- **PATH.** cron and launchd start with a minimal `PATH` that usually lacks
+  the `claude` binary, so `schedule` embeds its directory into the printed
+  lines automatically when it can find it.
 
 ## Development
 

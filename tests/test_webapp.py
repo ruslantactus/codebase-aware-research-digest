@@ -110,6 +110,7 @@ def test_status_empty_state(client):
         "last_digest_date": None,
         "profile_generated_at": None,
         "profile_fresh": False,
+        "schedule": {"daily_at": None, "ran_today": False},
     }
 
 
@@ -600,6 +601,131 @@ def test_profile_refresh_uses_resolved_project_config(client, monkeypatch):
     assert client.get("/api/run/log").json()["project"] == "other"
     assert seen["project"] == "other"
     assert client.post("/api/profile/refresh?project=nope").status_code == 404
+
+
+# --- daily scheduler -------------------------------------------------------------
+
+
+def _add_schedule(config_path, daily_at="07:30"):
+    text = config_path.read_text(encoding="utf-8")
+    config_path.write_text(
+        text + f'schedule:\n  daily_at: "{daily_at}"\n', encoding="utf-8"
+    )
+
+
+class _Trigger:
+    """Stands in for the run-start callback; returns .result and counts calls."""
+
+    def __init__(self, result=True):
+        self.result = result
+        self.calls = 0
+
+    def __call__(self):
+        self.calls += 1
+        return self.result
+
+
+def test_scheduler_fires_late_start_catches_up_and_marks_day(config_path):
+    _add_schedule(config_path)  # daily_at 07:30
+    trigger = _Trigger()
+    sched = webapp.DailyScheduler(config_path, trigger)
+    # catch-up: first tick at 09:00 fires immediately
+    assert sched.tick(now=datetime(2026, 7, 6, 9, 0)) is True
+    assert trigger.calls == 1
+    # in-memory mark: the same day never fires twice, even before the digest
+    # file has landed on disk
+    assert sched.tick(now=datetime(2026, 7, 6, 9, 1)) is False
+    assert trigger.calls == 1
+    # a new day fires again
+    assert sched.tick(now=datetime(2026, 7, 7, 7, 30)) is True
+    assert trigger.calls == 2
+
+
+def test_scheduler_skips_before_time(config_path):
+    _add_schedule(config_path)
+    trigger = _Trigger()
+    sched = webapp.DailyScheduler(config_path, trigger)
+    assert sched.tick(now=datetime(2026, 7, 6, 7, 29)) is False
+    assert trigger.calls == 0
+
+
+def test_scheduler_skips_when_digest_already_on_disk(config_path):
+    _add_schedule(config_path)
+    out = Path(load_config(config_path).delivery.output_dir)
+    out.mkdir(parents=True)
+    (out / "2026-07-06.md").write_text("# digest\n", encoding="utf-8")
+    trigger = _Trigger()
+    sched = webapp.DailyScheduler(config_path, trigger)
+    assert sched.tick(now=datetime(2026, 7, 6, 9, 0)) is False
+    assert trigger.calls == 0
+    # a same-day rerun file counts as "ran today" too
+    (out / "2026-07-06.md").unlink()
+    (out / "2026-07-06-2.md").write_text("# rerun\n", encoding="utf-8")
+    assert sched.tick(now=datetime(2026, 7, 6, 9, 0)) is False
+    assert trigger.calls == 0
+
+
+def test_scheduler_without_consent_warns_once_per_day(
+    config_path, rd_home, monkeypatch, caplog
+):
+    _add_schedule(config_path)
+    _revoke_consent(rd_home)
+    monkeypatch.setattr(webapp.llm, "would_use_claude_code", lambda config: True)
+    trigger = _Trigger()
+    sched = webapp.DailyScheduler(config_path, trigger)
+    with caplog.at_level(logging.WARNING):
+        assert sched.tick(now=datetime(2026, 7, 6, 9, 0)) is False
+        assert sched.tick(now=datetime(2026, 7, 6, 9, 1)) is False  # no re-warn
+        assert sched.tick(now=datetime(2026, 7, 7, 9, 0)) is False  # new day warns
+    assert trigger.calls == 0
+    warnings = [r for r in caplog.records if "consent" in r.getMessage()]
+    assert len(warnings) == 2
+
+
+def test_scheduler_retries_next_tick_when_slot_busy(config_path):
+    _add_schedule(config_path)
+    trigger = _Trigger(result=False)  # the shared run slot is busy
+    sched = webapp.DailyScheduler(config_path, trigger)
+    assert sched.tick(now=datetime(2026, 7, 6, 9, 0)) is False
+    assert trigger.calls == 1
+    # the day was not marked as fired: the next tick tries again
+    trigger.result = True
+    assert sched.tick(now=datetime(2026, 7, 6, 9, 1)) is True
+    assert trigger.calls == 2
+
+
+def test_scheduler_noop_without_daily_at(config_path):
+    trigger = _Trigger()
+    sched = webapp.DailyScheduler(config_path, trigger)
+    assert sched.tick(now=datetime(2026, 7, 6, 9, 0)) is False
+    assert trigger.calls == 0
+
+
+def test_scheduler_trigger_runs_the_api_run_code_path(config_path, monkeypatch):
+    _add_schedule(config_path)
+    app = webapp.create_app(config_path, start_scheduler=False)
+    client = TestClient(app)
+    monkeypatch.setattr(
+        webapp, "run_pipeline", lambda config, *, refresh_profile=False: None
+    )
+    assert app.state.scheduler.tick(now=datetime(2026, 7, 6, 9, 0)) is True
+    assert _wait_for(lambda: client.get("/api/run/log").json()["result"] is not None)
+    log = client.get("/api/run/log").json()
+    assert log["result"] == "ok: no digest written"
+    assert log["project"] == "webproj"
+
+
+def test_status_schedule_reports_daily_at_and_ran_today(config_path):
+    _add_schedule(config_path, daily_at="07:30")
+    client = TestClient(webapp.create_app(config_path, start_scheduler=False))
+    assert client.get("/api/status").json()["schedule"] == {
+        "daily_at": "07:30",
+        "ran_today": False,
+    }
+    out = Path(load_config(config_path).delivery.output_dir)
+    out.mkdir(parents=True)
+    (out / f"{date.today().isoformat()}.md").write_text("# d\n", encoding="utf-8")
+    assert client.get("/api/status").json()["schedule"]["ran_today"] is True
 
 
 # --- consent ------------------------------------------------------------------
