@@ -15,6 +15,7 @@ import os
 import re
 import tempfile
 import threading
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -29,6 +30,7 @@ from pydantic import BaseModel, Field
 
 from . import llm
 from .config import Config, ConfigError, load_config
+from .llm import digest_home
 from .memory import Memory
 from .pipeline import run_pipeline
 from .profiler import get_profile, is_fresh, load_cached_profile
@@ -53,14 +55,8 @@ class UnknownProjectError(Exception):
     """?project= names a project absent from the registry."""
 
 
-def digest_home() -> Path:
-    """Cross-project home: the projects registry plus UI-created project dirs.
-
-    RESEARCH_DIGEST_HOME overrides the ~/.research-digest default (tests point
-    it at a tmp dir).
-    """
-    override = os.environ.get("RESEARCH_DIGEST_HOME")
-    return Path(override).expanduser() if override else Path.home() / ".research-digest"
+# digest_home (imported from llm) is the cross-project home: the projects
+# registry, UI-created project dirs, consent.json and usage.jsonl all live there.
 
 
 def _registry_path() -> Path:
@@ -93,6 +89,89 @@ def _slugify(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
 
 
+# --- usage log (subscription metering) -------------------------------------------
+
+USAGE_WINDOW_HOURS = 5  # Anthropic's plan-limit window is a rolling 5 hours
+
+
+def _usage_log_path() -> Path:
+    return digest_home() / "usage.jsonl"
+
+
+def _num(value) -> float:
+    """A JSONL field that should be numeric; anything else counts as 0."""
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+
+
+def _empty_agg(by_model: bool = True) -> dict:
+    agg = {"calls": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
+    if by_model:
+        agg["by_model"] = {}
+    return agg
+
+
+def _add_entry(agg: dict, entry: dict) -> None:
+    agg["calls"] += 1
+    agg["input_tokens"] += int(_num(entry.get("input_tokens")))
+    agg["output_tokens"] += int(_num(entry.get("output_tokens")))
+    agg["cost_usd"] += float(_num(entry.get("cost_usd")))
+    by_model = agg.get("by_model")
+    if by_model is not None:
+        model = str(entry.get("model") or "unknown")
+        _add_entry(by_model.setdefault(model, _empty_agg(by_model=False)), entry)
+
+
+def _usage_entries(lines) -> list[dict]:
+    """Parse JSONL lines into dict entries; malformed lines are skipped."""
+    entries = []
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            data = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, dict):
+            entries.append(data)
+    return entries
+
+
+def _read_usage_lines() -> list[str]:
+    path = _usage_log_path()
+    if not path.exists():
+        return []
+    try:
+        return path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+
+
+def _entry_ts(entry: dict) -> Optional[datetime]:
+    """The entry's timestamp as an aware UTC datetime, or None when unusable."""
+    try:
+        ts = datetime.fromisoformat(str(entry.get("ts") or ""))
+    except ValueError:
+        return None
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return ts.astimezone(timezone.utc)
+
+
+def _usage_line_count() -> int:
+    return len(_read_usage_lines())
+
+
+def _usage_since(start_line: int) -> Optional[dict]:
+    """AGG-lite of usage lines appended after start_line; None when no log exists."""
+    if not _usage_log_path().exists():
+        return None
+    agg = _empty_agg(by_model=False)
+    for entry in _usage_entries(_read_usage_lines()[start_line:]):
+        _add_entry(agg, entry)
+    return agg
+
+
 class RunState:
     """At most one background job at a time, with a captured log buffer."""
 
@@ -102,6 +181,8 @@ class RunState:
         self.lines: list[str] = []
         self.result: Optional[str] = None
         self.project: Optional[str] = None  # which project the buffered log is for
+        self.usage_start: Optional[int] = None  # usage-log line count at job start
+        self.usage: Optional[dict] = None  # AGG-lite delta once the job completes
 
     @property
     def running(self) -> bool:
@@ -115,6 +196,8 @@ class RunState:
             self.lines = []
             self.result = None
             self.project = project
+            self.usage_start = _usage_line_count()
+            self.usage = None
             self.thread = threading.Thread(target=job, name=name, daemon=True)
             self.thread.start()
             return True
@@ -156,6 +239,8 @@ def _run_captured(state: RunState, job) -> None:
     finally:
         logger.removeHandler(handler)
         logger.setLevel(prev_level)
+        if state.usage_start is not None:
+            state.usage = _usage_since(state.usage_start)
 
 
 # --- request/response bodies ---------------------------------------------------
@@ -430,13 +515,65 @@ def create_app(config_path: Path) -> FastAPI:
         _write_registry(registry)
         return {"ok": True, "name": name}
 
+    # -- consent and usage (account-wide, not project-scoped) ----------------
+
+    @app.get("/api/consent")
+    def api_consent():
+        granted_at = llm.consent_granted_at()
+        return {"granted": granted_at is not None, "granted_at": granted_at}
+
+    @app.post("/api/consent")
+    def api_consent_post():
+        llm.grant_consent()
+        return {"ok": True}
+
+    def _consent_blocked(config: Config) -> Optional[JSONResponse]:
+        """403 when the job would run on the Claude Code login without consent."""
+        if not llm.has_consent() and llm.would_use_claude_code(config):
+            return JSONResponse(status_code=403, content={"error": "consent required"})
+        return None
+
+    @app.get("/api/usage")
+    def api_usage():
+        now = datetime.now(timezone.utc)
+        window_start = now - timedelta(hours=USAGE_WINDOW_HOURS)
+        window, today, all_time = _empty_agg(), _empty_agg(), _empty_agg()
+        by_project: dict[str, dict] = {}
+        for entry in _usage_entries(_read_usage_lines()):
+            ts = _entry_ts(entry)
+            if ts is None:
+                continue
+            _add_entry(all_time, entry)
+            if ts >= window_start:
+                _add_entry(window, entry)
+            if ts.date() == now.date():
+                _add_entry(today, entry)
+            name = str(entry.get("project") or "unknown")
+            _add_entry(by_project.setdefault(name, _empty_agg(by_model=False)), entry)
+        return {
+            "window_hours": USAGE_WINDOW_HOURS,
+            "window": window,
+            "today": today,
+            "all_time": all_time,
+            "by_project": by_project,
+            "note": (
+                "Counts this tool's own consumption only; interactive Claude Code "
+                "shares the same plan window — run /usage inside Claude Code for "
+                "the plan-wide gauge."
+            ),
+        }
+
     # -- background jobs ---------------------------------------------------
 
     @app.post("/api/run")
     def api_run(body: Optional[RunRequest] = None, project: Optional[str] = None):
         refresh_profile = body.refresh_profile if body else False
         run_config_path = _resolve_config_path(project)
-        project_name = load_config(run_config_path).project.name
+        run_config = load_config(run_config_path)
+        project_name = run_config.project.name
+        blocked = _consent_blocked(run_config)
+        if blocked is not None:
+            return blocked
 
         def job() -> str:
             config = load_config(run_config_path)
@@ -452,7 +589,11 @@ def create_app(config_path: Path) -> FastAPI:
     @app.post("/api/profile/refresh")
     def api_profile_refresh(project: Optional[str] = None):
         run_config_path = _resolve_config_path(project)
-        project_name = load_config(run_config_path).project.name
+        run_config = load_config(run_config_path)
+        project_name = run_config.project.name
+        blocked = _consent_blocked(run_config)
+        if blocked is not None:
+            return blocked
 
         def job() -> str:
             config = load_config(run_config_path)
@@ -479,6 +620,7 @@ def create_app(config_path: Path) -> FastAPI:
             "lines": list(RUN_STATE.lines),
             "result": RUN_STATE.result,
             "project": RUN_STATE.project,
+            "usage": RUN_STATE.usage,  # AGG-lite delta; null while running/no log
         }
 
     # -- feedback and config ------------------------------------------------

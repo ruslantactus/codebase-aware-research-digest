@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import research_digest.webapp as webapp
+from research_digest import llm
 from research_digest.config import load_config
 from research_digest.deliver import deliver
 from research_digest.digest import render_digest
@@ -36,6 +37,9 @@ def config_path(tmp_path, rd_home, monkeypatch):
         f'  output_dir: "{tmp_path / "digests"}"\n',
         encoding="utf-8",
     )
+    # Job endpoints are consent-gated; tests run pre-consented by default and
+    # consent tests unlink rd_home/"consent.json" to exercise the gate.
+    llm.grant_consent()
     # Fresh module-level run state per test.
     monkeypatch.setattr(webapp, "RUN_STATE", webapp.RunState())
     return path
@@ -290,6 +294,7 @@ def test_run_endpoint_lifecycle(client, monkeypatch):
     assert "Stage 1 — fetching…" in log["lines"]
     assert log["result"] is None
     assert log["project"] == "webproj"
+    assert log["usage"] is None  # null while running
     assert client.get("/api/status").json()["running"] is True
 
     # the single RunState slot is shared: both job endpoints 409 while busy
@@ -302,6 +307,7 @@ def test_run_endpoint_lifecycle(client, monkeypatch):
     assert _wait_for(lambda: not client.get("/api/run/log").json()["running"])
     log = client.get("/api/run/log").json()
     assert log["result"] == "ok: digests/2026-07-06.md"
+    assert log["usage"] is None  # no usage.jsonl was ever written
     assert calls == {"refresh_profile": True, "project": "webproj"}
 
 
@@ -383,7 +389,7 @@ def test_registry_auto_created_with_launch_project(client, config_path, rd_home)
 
 
 def test_registry_existing_name_left_as_is_launch_config_wins(config_path, rd_home):
-    rd_home.mkdir(parents=True)
+    rd_home.mkdir(parents=True, exist_ok=True)  # consent grant may have created it
     stale = {"projects": [{"name": "webproj", "config_path": "/somewhere/else.yaml"}]}
     (rd_home / "projects.json").write_text(json.dumps(stale), encoding="utf-8")
     client = TestClient(webapp.create_app(config_path))
@@ -594,3 +600,206 @@ def test_profile_refresh_uses_resolved_project_config(client, monkeypatch):
     assert client.get("/api/run/log").json()["project"] == "other"
     assert seen["project"] == "other"
     assert client.post("/api/profile/refresh?project=nope").status_code == 404
+
+
+# --- consent ------------------------------------------------------------------
+
+
+def _revoke_consent(rd_home):
+    (rd_home / "consent.json").unlink()
+
+
+def test_consent_get_post_roundtrip(client, rd_home):
+    _revoke_consent(rd_home)
+    assert client.get("/api/consent").json() == {"granted": False, "granted_at": None}
+    assert client.post("/api/consent").json() == {"ok": True}
+    body = client.get("/api/consent").json()
+    assert body["granted"] is True
+    assert isinstance(body["granted_at"], str)
+    # written to the same file the CLI/backend consult
+    data = json.loads((rd_home / "consent.json").read_text(encoding="utf-8"))
+    assert data == {"granted_at": body["granted_at"]}
+
+
+def test_run_403_without_consent_before_spawning(client, rd_home, monkeypatch):
+    _revoke_consent(rd_home)
+    monkeypatch.setattr(webapp.llm, "would_use_claude_code", lambda config: True)
+    monkeypatch.setattr(
+        webapp, "run_pipeline",
+        lambda *a, **k: pytest.fail("run_pipeline must not be reached without consent"),
+    )
+    for post in (
+        lambda: client.post("/api/run", json={}),
+        lambda: client.post("/api/profile/refresh"),
+    ):
+        resp = post()
+        assert resp.status_code == 403
+        assert resp.json() == {"error": "consent required"}
+    # nothing was spawned: the job slot is untouched
+    log = client.get("/api/run/log").json()
+    assert log["running"] is False
+    assert log["lines"] == []
+    assert log["result"] is None
+
+    # granting through the API unblocks the retry (the frontend's dialog flow)
+    assert client.post("/api/consent").json() == {"ok": True}
+    monkeypatch.setattr(
+        webapp, "run_pipeline", lambda config, *, refresh_profile=False: None
+    )
+    assert client.post("/api/run", json={}).status_code == 202
+    assert _wait_for(lambda: client.get("/api/run/log").json()["result"] is not None)
+
+
+def test_run_without_consent_api_backend_not_blocked(client, rd_home, monkeypatch):
+    _revoke_consent(rd_home)
+    monkeypatch.setattr(webapp.llm, "would_use_claude_code", lambda config: False)
+    monkeypatch.setattr(
+        webapp, "run_pipeline", lambda config, *, refresh_profile=False: None
+    )
+    assert client.post("/api/run", json={}).status_code == 202
+    assert _wait_for(lambda: client.get("/api/run/log").json()["result"] is not None)
+
+
+def test_run_with_consent_never_asks_backend_question(client, monkeypatch):
+    # consent granted (fixture): the would-use predicate must not even run
+    monkeypatch.setattr(
+        webapp.llm, "would_use_claude_code",
+        lambda config: pytest.fail("must short-circuit on granted consent"),
+    )
+    monkeypatch.setattr(
+        webapp, "run_pipeline", lambda config, *, refresh_profile=False: None
+    )
+    assert client.post("/api/run", json={}).status_code == 202
+    assert _wait_for(lambda: client.get("/api/run/log").json()["result"] is not None)
+
+
+# --- usage --------------------------------------------------------------------
+
+
+NOW = datetime(2026, 7, 6, 12, 0, tzinfo=timezone.utc)
+
+
+def _freeze_utc_now(monkeypatch, fixed):
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed if tz is not None else fixed.replace(tzinfo=None)
+
+    monkeypatch.setattr(webapp, "datetime", FrozenDateTime)
+
+
+def _usage_line(ts, project, model, inp, out, cost):
+    return json.dumps({
+        "ts": ts, "project": project, "model": model,
+        "input_tokens": inp, "output_tokens": out,
+        "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0,
+        "cost_usd": cost,
+    })
+
+
+def test_usage_missing_file_returns_zero_aggregates(client):
+    body = client.get("/api/usage").json()
+    empty = {
+        "calls": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0,
+        "by_model": {},
+    }
+    assert body["window_hours"] == 5
+    assert body["window"] == empty
+    assert body["today"] == empty
+    assert body["all_time"] == empty
+    assert body["by_project"] == {}
+    assert "Claude Code" in body["note"]
+
+
+def test_usage_aggregates_window_today_all_time(client, rd_home, monkeypatch):
+    _freeze_utc_now(monkeypatch, NOW)  # NOW = 2026-07-06 12:00 UTC; window >= 07:00
+    haiku, opus = "claude-haiku-4-5", "claude-opus-4-8"
+    lines = [
+        _usage_line("2026-07-06T11:30:00+00:00", "webproj", haiku, 100, 10, 0.25),
+        _usage_line("2026-07-06T11:45:00+00:00", "other", opus, 200, 20, 0.5),
+        # today but older than the rolling 5h window
+        _usage_line("2026-07-06T06:30:00+00:00", "webproj", haiku, 50, 5, 0.125),
+        # yesterday: all_time only
+        _usage_line("2026-07-05T23:00:00+00:00", "webproj", haiku, 7, 3, 2.0),
+        # exactly on the window boundary: included
+        _usage_line("2026-07-06T07:00:00+00:00", "webproj", haiku, 4, 2, 0.25),
+        # naive timestamp reads as UTC; missing project buckets under "unknown"
+        json.dumps({"ts": "2026-07-06T11:00:00", "model": haiku,
+                    "input_tokens": 1, "output_tokens": 1, "cost_usd": 1.0}),
+        "{malformed jsonl",                                    # skipped
+        json.dumps({"model": haiku, "input_tokens": 999}),     # no ts: skipped
+        json.dumps([1, 2, 3]),                                 # not an object: skipped
+    ]
+    (rd_home / "usage.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    body = client.get("/api/usage").json()
+    assert body["window_hours"] == 5
+    assert body["window"] == {
+        "calls": 4, "input_tokens": 305, "output_tokens": 33, "cost_usd": 2.0,
+        "by_model": {
+            haiku: {"calls": 3, "input_tokens": 105, "output_tokens": 13, "cost_usd": 1.5},
+            opus: {"calls": 1, "input_tokens": 200, "output_tokens": 20, "cost_usd": 0.5},
+        },
+    }
+    assert body["today"] == {
+        "calls": 5, "input_tokens": 355, "output_tokens": 38, "cost_usd": 2.125,
+        "by_model": {
+            haiku: {"calls": 4, "input_tokens": 155, "output_tokens": 18, "cost_usd": 1.625},
+            opus: {"calls": 1, "input_tokens": 200, "output_tokens": 20, "cost_usd": 0.5},
+        },
+    }
+    assert body["all_time"] == {
+        "calls": 6, "input_tokens": 362, "output_tokens": 41, "cost_usd": 4.125,
+        "by_model": {
+            haiku: {"calls": 5, "input_tokens": 162, "output_tokens": 21, "cost_usd": 3.625},
+            opus: {"calls": 1, "input_tokens": 200, "output_tokens": 20, "cost_usd": 0.5},
+        },
+    }
+    # by_project is AGG-lite: no by_model nesting
+    assert body["by_project"] == {
+        "webproj": {"calls": 4, "input_tokens": 161, "output_tokens": 20, "cost_usd": 2.625},
+        "other": {"calls": 1, "input_tokens": 200, "output_tokens": 20, "cost_usd": 0.5},
+        "unknown": {"calls": 1, "input_tokens": 1, "output_tokens": 1, "cost_usd": 1.0},
+    }
+    assert "/usage" in body["note"]
+
+
+def test_usage_entries_with_garbage_values_count_as_zero(client, rd_home):
+    (rd_home / "usage.jsonl").write_text(
+        json.dumps({
+            "ts": datetime.now(timezone.utc).isoformat(), "project": "webproj",
+            "model": "claude-haiku-4-5", "input_tokens": "many",
+            "output_tokens": None, "cost_usd": "free",
+        }) + "\n",
+        encoding="utf-8",
+    )
+    body = client.get("/api/usage").json()
+    assert body["all_time"]["calls"] == 1
+    assert body["all_time"]["input_tokens"] == 0
+    assert body["all_time"]["output_tokens"] == 0
+    assert body["all_time"]["cost_usd"] == 0
+
+
+def test_run_log_reports_usage_delta_for_the_job(client, rd_home, monkeypatch):
+    usage_path = rd_home / "usage.jsonl"
+    ts = datetime.now(timezone.utc).isoformat()
+    # a pre-existing line from an earlier run must not count toward this job
+    usage_path.write_text(
+        _usage_line(ts, "webproj", "claude-haiku-4-5", 1000, 100, 9.0) + "\n",
+        encoding="utf-8",
+    )
+
+    def fake_run_pipeline(config, *, refresh_profile=False):
+        with usage_path.open("a", encoding="utf-8") as fh:
+            fh.write(_usage_line(ts, "webproj", "claude-haiku-4-5", 10, 2, 0.25) + "\n")
+            fh.write("garbage line\n")  # malformed lines don't break the delta
+            fh.write(_usage_line(ts, "webproj", "claude-opus-4-8", 30, 4, 0.5) + "\n")
+        return None
+
+    monkeypatch.setattr(webapp, "run_pipeline", fake_run_pipeline)
+    assert client.post("/api/run", json={}).status_code == 202
+    assert _wait_for(lambda: client.get("/api/run/log").json()["result"] is not None)
+    log = client.get("/api/run/log").json()
+    assert log["usage"] == {
+        "calls": 2, "input_tokens": 40, "output_tokens": 6, "cost_usd": 0.75,
+    }

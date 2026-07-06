@@ -91,6 +91,31 @@ def cmd_run(args) -> int:
     return 0
 
 
+def cmd_consent(args) -> int:
+    granted = llm.consent_granted_at()
+    if granted:
+        print(f"Consent already granted at {granted} ({llm.consent_path()}).")
+        return 0
+    if args.yes:
+        print(llm.CONSENT_EXPLANATION)
+        llm.grant_consent()
+        print("Consent granted.")
+        return 0
+    if not sys.stdin.isatty():
+        print(llm.CONSENT_EXPLANATION)
+        print(
+            "Error: stdin is not a terminal — rerun as `research-digest consent --yes` "
+            "to grant consent non-interactively.",
+            file=sys.stderr,
+        )
+        return 1
+    if llm.prompt_for_consent():
+        print("Consent granted.")
+        return 0
+    print("Consent not granted.")
+    return 1
+
+
 def cmd_rate(args) -> int:
     config = load_config(args.config)
     memory = Memory.load(config.state_dir)
@@ -226,6 +251,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--refresh-profile", action="store_true",
                    help="rebuild the project profile before running")
     p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("consent", parents=[common],
+                       help="grant the one-time consent to run LLM calls on your "
+                            "Claude subscription (Claude Code login)")
+    p.add_argument("--yes", action="store_true",
+                   help="grant consent without prompting (for scripts/non-TTY)")
+    p.set_defaults(func=cmd_consent)
 
     p = sub.add_parser("rate", parents=[common],
                        help="record feedback on a recommended paper (phase 3)")

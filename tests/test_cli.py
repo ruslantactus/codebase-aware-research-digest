@@ -1,6 +1,8 @@
+import json
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import requests
@@ -338,3 +340,59 @@ def test_backend_runtime_error_is_friendly(tmp_path, monkeypatch, capsys):
     err = capsys.readouterr().err
     assert "Claude Code CLI exited" in err
     assert "Traceback" not in err
+
+
+# --- consent command ------------------------------------------------------------
+
+
+@pytest.fixture
+def rd_home(tmp_path, monkeypatch):
+    home = tmp_path / "rd-home"
+    monkeypatch.setenv("RESEARCH_DIGEST_HOME", str(home))
+    return home
+
+
+def test_consent_yes_grants_directly(tmp_path, monkeypatch, capsys, rd_home):
+    monkeypatch.chdir(tmp_path)  # no config.yaml needed for `consent`
+    assert cli.main(["consent", "--yes"]) == 0
+    out = capsys.readouterr().out
+    assert "Claude Code login" in out  # explanation is printed even with --yes
+    assert "Consent granted." in out
+    data = json.loads((rd_home / "consent.json").read_text(encoding="utf-8"))
+    assert datetime.fromisoformat(data["granted_at"])  # valid ISO timestamp
+
+
+def test_consent_reports_existing_grant(tmp_path, monkeypatch, capsys, rd_home):
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["consent", "--yes"]) == 0
+    granted_at = json.loads(
+        (rd_home / "consent.json").read_text(encoding="utf-8")
+    )["granted_at"]
+    capsys.readouterr()
+    assert cli.main(["consent"]) == 0
+    out = capsys.readouterr().out
+    assert "already granted" in out.lower()
+    assert granted_at in out
+
+
+def test_consent_non_tty_without_yes_fails_with_hint(
+    tmp_path, monkeypatch, capsys, rd_home
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: False))
+    assert cli.main(["consent"]) == 1
+    captured = capsys.readouterr()
+    assert "--yes" in captured.err
+    assert not (rd_home / "consent.json").exists()
+
+
+def test_consent_tty_prompt_no_then_yes(tmp_path, monkeypatch, capsys, rd_home):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+    assert cli.main(["consent"]) == 1
+    assert "not granted" in capsys.readouterr().out.lower()
+    assert not (rd_home / "consent.json").exists()
+    monkeypatch.setattr("builtins.input", lambda prompt="": "y")
+    assert cli.main(["consent"]) == 0
+    assert (rd_home / "consent.json").exists()

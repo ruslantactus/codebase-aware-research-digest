@@ -1,5 +1,6 @@
 import json
 import subprocess
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -15,6 +16,18 @@ from research_digest.llm import (
     get_backend,
 )
 from research_digest.models import ProfileDraft
+
+
+@pytest.fixture(autouse=True)
+def rd_home(tmp_path, monkeypatch):
+    """Isolate consent/usage state from the developer's real ~/.research-digest."""
+    home = tmp_path / "rd-home"
+    monkeypatch.setenv("RESEARCH_DIGEST_HOME", str(home))
+    return home
+
+
+def _tty_stdin(monkeypatch, tty=True):
+    monkeypatch.setattr(llm.sys, "stdin", SimpleNamespace(isatty=lambda: tty))
 
 
 # --- AnthropicBackend (SDK path) -------------------------------------------
@@ -111,16 +124,23 @@ class Reply(BaseModel):
     score: int
 
 
-def _envelope(result_text, *, subtype="success", is_error=False):
-    return json.dumps({
+_USAGE_DEFAULT = {"input_tokens": 10, "output_tokens": 5}
+
+
+def _envelope(result_text, *, subtype="success", is_error=False,
+              usage=_USAGE_DEFAULT, cost=0.0001):
+    envelope = {
         "type": "result",
         "subtype": subtype,
         "is_error": is_error,
         "result": result_text,
         "stop_reason": "end_turn",
-        "usage": {"input_tokens": 10, "output_tokens": 5},
-        "total_cost_usd": 0.0001,
-    })
+    }
+    if usage is not None:
+        envelope["usage"] = usage
+    if cost is not None:
+        envelope["total_cost_usd"] = cost
+    return json.dumps(envelope)
 
 
 def _proc(stdout, returncode=0, stderr=""):
@@ -279,11 +299,15 @@ def test_get_backend_explicit_claude_code_without_binary(monkeypatch):
         get_backend(_cfg("claude-code"))
 
 
-def test_get_backend_explicit_claude_code_with_binary(monkeypatch):
+def test_get_backend_explicit_claude_code_with_binary(monkeypatch, rd_home):
     monkeypatch.setattr(llm.shutil, "which", lambda name: "/fake/claude")
+    llm.grant_consent()
     backend = get_backend(_cfg("claude-code"))
     assert isinstance(backend, ClaudeCodeBackend)
     assert backend.binary == "/fake/claude"
+    # get_backend threads the shared usage log and the project name through
+    assert backend.usage_log == rd_home / "usage.jsonl"
+    assert backend.project == "My project"  # ProjectConfig default
 
 
 def test_get_backend_auto_prefers_api_when_key_set(monkeypatch):
@@ -314,6 +338,7 @@ def test_get_backend_auto_falls_back_to_claude_code(monkeypatch):
     monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
     monkeypatch.setattr(anthropic, "Anthropic", lambda: BareClient())
     monkeypatch.setattr(llm.shutil, "which", lambda name: "/fake/claude")
+    llm.grant_consent()
     backend = get_backend(_cfg("auto"))
     assert isinstance(backend, ClaudeCodeBackend)
     assert backend.binary == "/fake/claude"
@@ -331,3 +356,206 @@ def test_get_backend_auto_with_nothing_names_both_remedies(monkeypatch):
     msg = str(excinfo.value)
     assert "ANTHROPIC_API_KEY" in msg
     assert "Claude Code" in msg
+
+
+def test_would_use_claude_code_selection(monkeypatch):
+    import anthropic
+
+    assert llm.would_use_claude_code(_cfg("api")) is False
+    assert llm.would_use_claude_code(_cfg("claude-code")) is True
+    # auto: the API wins when credentials resolve, else the CLI when installed
+    monkeypatch.setattr(anthropic, "Anthropic", lambda: KeyedClient())
+    assert llm.would_use_claude_code(_cfg("auto")) is False
+    monkeypatch.setattr(anthropic, "Anthropic", lambda: BareClient())
+    monkeypatch.setattr(llm.shutil, "which", lambda name: "/fake/claude")
+    assert llm.would_use_claude_code(_cfg("auto")) is True
+    monkeypatch.setattr(llm.shutil, "which", lambda name: None)
+    assert llm.would_use_claude_code(_cfg("auto")) is False
+    # a pure predicate: no prompt happened, no consent was written
+    assert llm.has_consent() is False
+
+
+# --- consent gate --------------------------------------------------------------
+
+
+def test_consent_file_lifecycle(rd_home):
+    assert llm.has_consent() is False
+    assert llm.consent_granted_at() is None
+    granted = llm.grant_consent()
+    assert llm.has_consent() is True
+    assert llm.consent_granted_at() == granted
+    data = json.loads((rd_home / "consent.json").read_text(encoding="utf-8"))
+    assert data == {"granted_at": granted}
+    datetime.fromisoformat(granted)  # stored as a parseable ISO timestamp
+
+
+def test_consent_corrupt_file_reads_as_absent(rd_home):
+    rd_home.mkdir(parents=True)
+    (rd_home / "consent.json").write_text("{not json", encoding="utf-8")
+    assert llm.has_consent() is False
+    assert llm.consent_granted_at() is None
+
+
+def test_get_backend_claude_code_tty_yes_grants_and_proceeds(
+    monkeypatch, rd_home, capsys
+):
+    monkeypatch.setattr(llm.shutil, "which", lambda name: "/fake/claude")
+    _tty_stdin(monkeypatch)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "y")
+    backend = get_backend(_cfg("claude-code"))
+    assert isinstance(backend, ClaudeCodeBackend)
+    assert llm.has_consent() is True
+    out = capsys.readouterr().out
+    assert "Claude Code login" in out
+    assert "5-hour" in out
+    assert "usage.jsonl" in out
+
+
+def test_get_backend_claude_code_tty_no_refuses(monkeypatch, rd_home):
+    monkeypatch.setattr(llm.shutil, "which", lambda name: "/fake/claude")
+    _tty_stdin(monkeypatch)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+    with pytest.raises(CredentialsError):
+        get_backend(_cfg("claude-code"))
+    assert llm.has_consent() is False
+    assert not (rd_home / "consent.json").exists()
+
+
+def test_get_backend_claude_code_non_tty_names_three_remedies(monkeypatch, rd_home):
+    monkeypatch.setattr(llm.shutil, "which", lambda name: "/fake/claude")
+    _tty_stdin(monkeypatch, tty=False)
+    monkeypatch.setattr(
+        "builtins.input", lambda prompt="": pytest.fail("must not prompt without a TTY")
+    )
+    with pytest.raises(CredentialsError) as excinfo:
+        get_backend(_cfg("claude-code"))
+    msg = str(excinfo.value)
+    assert "research-digest consent" in msg
+    assert "web UI" in msg
+    assert "models.backend: api" in msg
+
+
+def test_get_backend_auto_fallback_also_requires_consent(monkeypatch, rd_home):
+    import anthropic
+
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    monkeypatch.setattr(anthropic, "Anthropic", lambda: BareClient())
+    monkeypatch.setattr(llm.shutil, "which", lambda name: "/fake/claude")
+    _tty_stdin(monkeypatch, tty=False)
+    with pytest.raises(CredentialsError, match="[Cc]onsent"):
+        get_backend(_cfg("auto"))
+
+
+def test_get_backend_granted_consent_never_prompts(monkeypatch, rd_home):
+    monkeypatch.setattr(llm.shutil, "which", lambda name: "/fake/claude")
+    llm.grant_consent()
+    monkeypatch.setattr(
+        "builtins.input", lambda prompt="": pytest.fail("must not prompt again")
+    )
+    assert isinstance(get_backend(_cfg("claude-code")), ClaudeCodeBackend)
+
+
+def test_get_backend_api_never_needs_consent(monkeypatch, rd_home):
+    import anthropic
+
+    monkeypatch.setattr(anthropic, "Anthropic", lambda: KeyedClient())
+    _tty_stdin(monkeypatch, tty=False)
+    assert isinstance(get_backend(_cfg("api")), AnthropicBackend)
+    assert llm.has_consent() is False
+
+
+def test_get_backend_missing_binary_error_wins_over_consent(monkeypatch, rd_home):
+    # No consent AND no binary: the user gets the actionable install error,
+    # not a consent prompt for a backend that cannot run.
+    monkeypatch.setattr(llm.shutil, "which", lambda name: None)
+    _tty_stdin(monkeypatch, tty=False)
+    with pytest.raises(CredentialsError, match="Claude Code CLI not found"):
+        get_backend(_cfg("claude-code"))
+
+
+# --- usage metering -------------------------------------------------------------
+
+
+def _read_usage(path):
+    return [
+        json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+
+
+def test_usage_log_line_per_successful_call(monkeypatch, tmp_path):
+    log = tmp_path / "usage.jsonl"
+    envelope = _envelope(
+        '{"greeting": "hi", "score": 7}',
+        usage={
+            "input_tokens": 11,
+            "output_tokens": 22,
+            "cache_creation_input_tokens": 33,
+            "cache_read_input_tokens": 44,
+        },
+        cost=0.125,
+    )
+    monkeypatch.setattr(llm.subprocess, "run", FakeRun([_proc(envelope)]))
+    backend = ClaudeCodeBackend(binary="/fake/claude", usage_log=log, project="proj-a")
+    backend.parse(model="claude-haiku-4-5", system="s", user="u", output_type=Reply)
+    entries = _read_usage(log)
+    assert len(entries) == 1
+    entry = entries[0]
+    assert entry["project"] == "proj-a"
+    assert entry["model"] == "claude-haiku-4-5"
+    assert entry["input_tokens"] == 11
+    assert entry["output_tokens"] == 22
+    assert entry["cache_creation_input_tokens"] == 33
+    assert entry["cache_read_input_tokens"] == 44
+    assert entry["cost_usd"] == 0.125
+    assert datetime.fromisoformat(entry["ts"]).tzinfo is not None  # aware UTC
+
+
+def test_usage_log_records_each_cli_invocation_on_retry(monkeypatch, tmp_path):
+    log = tmp_path / "usage.jsonl"
+    monkeypatch.setattr(llm.subprocess, "run", FakeRun([
+        _proc(_envelope("prose, not JSON", cost=0.25)),
+        _proc(_envelope('{"greeting": "hi", "score": 7}', cost=0.5)),
+    ]))
+    backend = ClaudeCodeBackend(binary="/fake/claude", usage_log=log, project="p")
+    out = backend.parse(model="m", system="s", user="u", output_type=Reply)
+    assert out == Reply(greeting="hi", score=7)
+    # both CLI invocations consumed quota, so both are logged
+    assert [e["cost_usd"] for e in _read_usage(log)] == [0.25, 0.5]
+
+
+def test_usage_log_missing_envelope_fields_default_to_zero(monkeypatch, tmp_path):
+    log = tmp_path / "usage.jsonl"
+    envelope = _envelope('{"greeting": "hi", "score": 7}', usage=None, cost=None)
+    monkeypatch.setattr(llm.subprocess, "run", FakeRun([_proc(envelope)]))
+    backend = ClaudeCodeBackend(binary="/fake/claude", usage_log=log, project="p")
+    backend.parse(model="m", system="s", user="u", output_type=Reply)
+    entry = _read_usage(log)[0]
+    assert entry["input_tokens"] == 0
+    assert entry["output_tokens"] == 0
+    assert entry["cache_creation_input_tokens"] == 0
+    assert entry["cache_read_input_tokens"] == 0
+    assert entry["cost_usd"] == 0
+
+
+def test_usage_log_skips_failed_invocations(monkeypatch, tmp_path):
+    log = tmp_path / "usage.jsonl"
+    monkeypatch.setattr(llm.subprocess, "run", FakeRun([
+        _proc(_envelope("boom", subtype="error_during_execution", is_error=True)),
+    ]))
+    backend = ClaudeCodeBackend(binary="/fake/claude", usage_log=log, project="p")
+    with pytest.raises(RuntimeError):
+        backend.parse(model="m", system="s", user="u", output_type=Reply)
+    assert not log.exists()
+
+
+def test_usage_log_failure_never_breaks_the_call(monkeypatch, tmp_path):
+    blocker = tmp_path / "blocker"
+    blocker.write_text("a file where a directory is needed", encoding="utf-8")
+    log = blocker / "usage.jsonl"  # parent is a file: every append must fail
+    monkeypatch.setattr(
+        llm.subprocess, "run", FakeRun([_proc(_envelope('{"greeting": "hi", "score": 7}'))])
+    )
+    backend = ClaudeCodeBackend(binary="/fake/claude", usage_log=log, project="p")
+    out = backend.parse(model="m", system="s", user="u", output_type=Reply)
+    assert out == Reply(greeting="hi", score=7)
