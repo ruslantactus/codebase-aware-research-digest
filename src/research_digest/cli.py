@@ -40,9 +40,9 @@ def cmd_profile(args) -> int:
     ):
         profile = None  # stale cache: rebuild below
     if profile is None:
-        client = llm.get_client()
+        backend = llm.get_backend(config)
         profile = get_profile(
-            client,
+            backend,
             config,
             lambda: read_repos(config.repos, config.github_token()),
             force_refresh=args.refresh,
@@ -190,6 +190,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 1
     except anthropic.APIError as exc:
         print(f"Anthropic API error: {exc}", file=sys.stderr)
+        return 1
+    except RuntimeError as exc:
+        # e.g. Claude Code CLI failures or all-chunks-failed aborts.
+        print(f"Error: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         print("Interrupted.", file=sys.stderr)

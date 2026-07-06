@@ -4,7 +4,6 @@ from __future__ import annotations
 import logging
 
 from .models import Paper, ProjectProfile, TriageBatch, TriageResult
-from .llm import parse_structured
 
 log = logging.getLogger(__name__)
 
@@ -37,7 +36,7 @@ def _papers_block(papers: list[Paper]) -> str:
 
 
 def triage_papers(
-    client,
+    backend,
     *,
     model: str,
     profile: ProjectProfile,
@@ -65,8 +64,7 @@ def triage_papers(
             user += "\n\nTeam feedback on past recommendations:\n" + feedback
         user += "\n\nNew papers to triage:\n\n" + _papers_block(chunk)
         try:
-            batch = parse_structured(
-                client,
+            batch = backend.parse(
                 model=model,
                 system=TRIAGE_SYSTEM,
                 user=user,

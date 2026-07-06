@@ -162,13 +162,13 @@ def _write_profile(state_dir, generated_at):
     return profile
 
 
-def test_profile_rebuilds_stale_cache(tmp_path, monkeypatch, capsys, fake_client_factory):
+def test_profile_rebuilds_stale_cache(tmp_path, monkeypatch, capsys, fake_backend_factory):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "config.yaml").write_text("project:\n  name: x\n")
     stale = _write_profile(
         ".digest_state", datetime.now(timezone.utc) - timedelta(hours=48)
     )
-    monkeypatch.setattr(cli.llm, "get_client", lambda: fake_client_factory([DRAFT]))
+    monkeypatch.setattr(cli.llm, "get_backend", lambda config: fake_backend_factory([DRAFT]))
     monkeypatch.setattr(
         cli, "read_repos", lambda repos, token: [RepoSignals(name="o/r", source="s")]
     )
@@ -178,15 +178,15 @@ def test_profile_rebuilds_stale_cache(tmp_path, monkeypatch, capsys, fake_client
     assert rebuilt.generated_at > stale.generated_at
 
 
-def test_profile_uses_fresh_cache_without_client(tmp_path, monkeypatch, capsys):
+def test_profile_uses_fresh_cache_without_backend(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "config.yaml").write_text("project:\n  name: x\n")
     _write_profile(".digest_state", datetime.now(timezone.utc))
 
-    def no_client():
-        raise AssertionError("fresh cache must not create a client")
+    def no_backend(config):
+        raise AssertionError("fresh cache must not create a backend")
 
-    monkeypatch.setattr(cli.llm, "get_client", no_client)
+    monkeypatch.setattr(cli.llm, "get_backend", no_backend)
     assert cli.main(["profile"]) == 0
     assert "cached" in capsys.readouterr().out
 
@@ -196,11 +196,26 @@ def test_missing_credentials_is_friendly_error(tmp_path, monkeypatch, capsys):
     (tmp_path / "config.yaml").write_text("project:\n  name: x\n")
     from research_digest.llm import CredentialsError
 
-    def fake_get_client():
+    def fake_get_backend(config):
         raise CredentialsError("No Anthropic credentials found. Export ANTHROPIC_API_KEY.")
 
-    monkeypatch.setattr(cli.llm, "get_client", fake_get_client)
+    monkeypatch.setattr(cli.llm, "get_backend", fake_get_backend)
     assert cli.main(["profile", "--refresh"]) == 1
     err = capsys.readouterr().err
     assert "ANTHROPIC_API_KEY" in err
+    assert "Traceback" not in err
+
+
+def test_backend_runtime_error_is_friendly(tmp_path, monkeypatch, capsys):
+    # e.g. the Claude Code CLI failing mid-run must not dump a traceback.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config.yaml").write_text("project:\n  name: x\n")
+
+    def fake_run_pipeline(config, *, refresh_profile, dry_run):
+        raise RuntimeError("Claude Code CLI exited with code 1: not logged in")
+
+    monkeypatch.setattr(cli, "run_pipeline", fake_run_pipeline)
+    assert cli.main(["run"]) == 1
+    err = capsys.readouterr().err
+    assert "Claude Code CLI exited" in err
     assert "Traceback" not in err

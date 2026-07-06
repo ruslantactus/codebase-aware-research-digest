@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Callable, Optional, Union
 
 from .config import Config
-from .llm import ADAPTIVE_THINKING, parse_structured
+from .llm import ADAPTIVE_THINKING
 from .models import ProfileDraft, ProjectProfile, RepoSignals
 
 log = logging.getLogger(__name__)
@@ -69,14 +69,13 @@ def signals_block(signals: list[RepoSignals]) -> str:
     return "\n\n\n".join(parts)
 
 
-def build_profile(client, config: Config, signals: list[RepoSignals]) -> ProjectProfile:
+def build_profile(backend, config: Config, signals: list[RepoSignals]) -> ProjectProfile:
     user = (
         f"Project name: {config.project.name}\n"
         f"Team's own description (seed): {config.project.description or '(none provided)'}\n\n"
         f"Repository signals:\n\n{signals_block(signals) or '(no repositories configured)'}"
     )
-    draft = parse_structured(
-        client,
+    draft = backend.parse(
         model=config.models.analysis,
         system=PROFILE_SYSTEM,
         user=user,
@@ -126,7 +125,7 @@ def load_cached_profile(state_dir: Union[str, Path]) -> Optional[ProjectProfile]
 
 
 def get_profile(
-    client,
+    backend,
     config: Config,
     signals_loader: Callable[[], list[RepoSignals]],
     *,
@@ -146,7 +145,7 @@ def get_profile(
     if not signals and cached:
         log.warning("No repo signals available; keeping stale cached profile")
         return cached
-    profile = build_profile(client, config, signals)
+    profile = build_profile(backend, config, signals)
     save_profile(profile, config.state_dir)
     log.info("Rebuilt project profile from %d repo(s)", len(signals))
     return profile

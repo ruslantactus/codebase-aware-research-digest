@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 
 from .config import FilterConfig
-from .llm import ADAPTIVE_THINKING, parse_structured
+from .llm import ADAPTIVE_THINKING
 from .models import DigestItem, Paper, PaperAssessment, ProjectProfile
 
 log = logging.getLogger(__name__)
@@ -48,7 +48,7 @@ def _paper_block(paper: Paper) -> str:
 
 
 def assess_paper(
-    client,
+    backend,
     *,
     model: str,
     profile: ProjectProfile,
@@ -59,8 +59,7 @@ def assess_paper(
     if feedback:
         user += "\n\nTeam feedback on past recommendations:\n" + feedback
     user += "\n\nPaper under review:\n\n" + _paper_block(paper)
-    return parse_structured(
-        client,
+    return backend.parse(
         model=model,
         system=ANALYSIS_SYSTEM,
         user=user,
@@ -71,7 +70,7 @@ def assess_paper(
 
 
 def analyze_papers(
-    client,
+    backend,
     *,
     model: str,
     profile: ProjectProfile,
@@ -91,7 +90,7 @@ def analyze_papers(
     for paper in papers:
         try:
             assessment = assess_paper(
-                client, model=model, profile=profile, paper=paper, feedback=feedback
+                backend, model=model, profile=profile, paper=paper, feedback=feedback
             )
         except Exception as exc:
             failed_ids.add(paper.arxiv_id)

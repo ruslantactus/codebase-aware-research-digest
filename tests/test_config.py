@@ -15,6 +15,7 @@ def test_defaults_from_minimal_yaml(tmp_path):
     assert cfg.arxiv.max_results == 500
     assert cfg.models.analysis == "claude-opus-4-8"
     assert cfg.models.triage == "claude-haiku-4-5"
+    assert cfg.models.backend == "auto"
     assert cfg.filter.max_items == 5
 
 
@@ -49,6 +50,21 @@ state_dir: .state
     assert cfg.filter.triage_threshold == 7
     assert cfg.delivery.slack_webhook_env == "SLACK_HOOK"
     assert cfg.state_dir == ".state"
+
+
+def test_models_backend_accepts_known_values(tmp_path):
+    p = tmp_path / "config.yaml"
+    p.write_text("models:\n  backend: claude-code\n")
+    assert load_config(p).models.backend == "claude-code"
+    p.write_text("models:\n  backend: api\n")
+    assert load_config(p).models.backend == "api"
+
+
+def test_models_backend_rejects_unknown_value(tmp_path):
+    p = tmp_path / "config.yaml"
+    p.write_text("models:\n  backend: openai\n")
+    with pytest.raises(ConfigError, match="models.backend"):
+        load_config(p)
 
 
 def test_missing_file_raises(tmp_path):

@@ -26,7 +26,7 @@ def run_pipeline(
     *,
     refresh_profile: bool = False,
     dry_run: bool = False,
-    client=None,
+    backend=None,
     now: Optional[datetime] = None,
 ) -> Optional[Path]:
     """Run Stage 1-4 once. Returns the digest path, or None on dry runs."""
@@ -79,12 +79,12 @@ def run_pipeline(
         )
         return deliver(render_digest(digest), digest, config)
 
-    if client is None:
-        client = llm.get_client()
+    if backend is None:
+        backend = llm.get_backend(config)
 
     log.info("Stage 2 — project state profile…")
     profile = get_profile(
-        client,
+        backend,
         config,
         lambda: read_repos(config.repos, config.github_token()),
         force_refresh=refresh_profile,
@@ -97,7 +97,7 @@ def run_pipeline(
     if unseen:
         log.info("Stage 3 — triaging %d papers…", len(unseen))
         triaged, scored_ids = triage_papers(
-            client,
+            backend,
             model=config.models.triage,
             profile=profile,
             papers=unseen,
@@ -110,7 +110,7 @@ def run_pipeline(
     if triaged:
         log.info("Stage 4 — deep-assessing %d candidate(s)…", len(triaged))
         items, failed_ids = analyze_papers(
-            client,
+            backend,
             model=config.models.analysis,
             profile=profile,
             papers=[p for p, _ in triaged],

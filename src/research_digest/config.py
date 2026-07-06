@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Optional, Union
+from typing import Literal, Optional, Union
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -40,6 +40,7 @@ class FilterConfig(BaseModel):
 class ModelsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    backend: Literal["auto", "api", "claude-code"] = "auto"
     triage: str = "claude-haiku-4-5"
     analysis: str = "claude-opus-4-8"
 

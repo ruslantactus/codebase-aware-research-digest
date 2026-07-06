@@ -1,11 +1,10 @@
 from datetime import datetime, timezone
-from types import SimpleNamespace
 
 import pytest
 
 
-class FakeMessages:
-    """Stands in for anthropic client.messages; returns queued parsed outputs."""
+class FakeBackend:
+    """Stands in for an llm backend; .parse() returns queued outputs in order."""
 
     def __init__(self, outputs):
         self.outputs = list(outputs)
@@ -14,21 +13,16 @@ class FakeMessages:
     def parse(self, **kwargs):
         self.calls.append(kwargs)
         if not self.outputs:
-            raise AssertionError("FakeClient ran out of queued outputs")
+            raise AssertionError("FakeBackend ran out of queued outputs")
         result = self.outputs.pop(0)
         if isinstance(result, Exception):
             raise result
-        return SimpleNamespace(parsed_output=result, stop_reason="end_turn")
-
-
-class FakeClient:
-    def __init__(self, outputs):
-        self.messages = FakeMessages(outputs)
+        return result
 
 
 @pytest.fixture
-def fake_client_factory():
-    return FakeClient
+def fake_backend_factory():
+    return FakeBackend
 
 
 @pytest.fixture
