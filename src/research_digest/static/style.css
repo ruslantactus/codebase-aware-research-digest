@@ -717,6 +717,128 @@ a { color: var(--accent-strong); }
   line-height: 1.35;
 }
 
+/* "What's new" lead strip — THE takeaway of the card */
+
+.whats-new {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border-left: 3px solid var(--accent);
+  background: var(--accent-tint);
+  border-radius: 0 var(--radius-s) var(--radius-s) 0;
+  padding: 10px 14px 11px;
+  margin-bottom: 12px;
+}
+
+.whats-new-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--accent-strong);
+}
+
+.whats-new-text .prose p,
+.whats-new-text .prose ul.bullet-list li {
+  font-size: 14.5px;
+  font-weight: 550;
+  line-height: 1.55;
+  color: var(--text);
+}
+
+/* jargon terms — dotted underline, click to explain */
+
+.jargon-term {
+  appearance: none;
+  display: inline;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  white-space: normal;
+  cursor: help;
+  border-radius: 3px;
+  text-decoration: underline dotted;
+  text-decoration-color: var(--accent-strong);
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 3px;
+}
+
+.jargon-term:hover { color: var(--accent-strong); }
+.jargon-term[aria-expanded="true"] { color: var(--accent-strong); text-decoration-style: solid; }
+
+/* the explanation popover — one at a time, anchored to the clicked term */
+
+.jargon-pop {
+  position: fixed;
+  z-index: 80;
+  width: min(320px, calc(100vw - 24px));
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--shadow-pop);
+  padding: 12px 14px;
+}
+
+.jargon-pop:focus-visible { outline: none; }
+
+/* caret: points down at the term (popover above); .below flips it upward */
+.jargon-pop::after {
+  content: "";
+  position: absolute;
+  left: var(--arrow-left, 50%);
+  bottom: -6px;
+  width: 10px;
+  height: 10px;
+  margin-left: -5px;
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  transform: rotate(45deg);
+}
+
+.jargon-pop.below::after {
+  bottom: auto;
+  top: -6px;
+  border: 0;
+  border-left: 1px solid var(--border);
+  border-top: 1px solid var(--border);
+}
+
+.jargon-pop-term {
+  font-size: 13px;
+  font-weight: 700;
+  margin-bottom: 4px;
+  overflow-wrap: anywhere;
+}
+
+.jargon-pop-text {
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-2);
+  overflow-wrap: break-word;
+}
+
+.jargon-pop-missing { font-style: italic; color: var(--muted); }
+
+.jargon-pop-foot {
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline);
+}
+
+.jargon-pop-search {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--muted);
+  text-decoration: none;
+}
+
+.jargon-pop-search:hover { color: var(--accent-strong); text-decoration: underline; }
+
 /* sections */
 
 .paper-lead { margin-bottom: 10px; }

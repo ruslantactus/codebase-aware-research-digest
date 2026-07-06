@@ -4,6 +4,7 @@ from research_digest.models import (
     ComponentArea,
     Digest,
     DigestItem,
+    JargonTerm,
     PaperAssessment,
     ProjectProfile,
 )
@@ -77,6 +78,58 @@ def test_digest_item_helps_with_defaults_empty(make_paper):
         assessment=PaperAssessment(include=True, relevance=9, actionability=8, impact_vs_effort=7),
     )
     assert item.helps_with == []
+
+
+def test_jargon_term_holds_term_and_explanation():
+    j = JargonTerm(
+        term="inverse kinematics",
+        explanation="Working backwards from where the hand should be to the joint angles.",
+    )
+    assert j.term == "inverse kinematics"
+    assert j.explanation.startswith("Working backwards")
+
+
+def test_assessment_whats_new_and_jargon_default_empty():
+    a = PaperAssessment(include=True, relevance=8, actionability=7, impact_vs_effort=6)
+    assert a.whats_new == ""
+    assert a.jargon == []
+
+
+def test_assessment_holds_whats_new_and_jargon():
+    a = PaperAssessment(
+        include=True, relevance=8, actionability=7, impact_vs_effort=6,
+        whats_new="Made the robot decide its next moves in one step instead of dozens.",
+        jargon=[JargonTerm(term="diffusion policy", explanation="A way to pick actions by refining noise.")],
+    )
+    assert a.whats_new.startswith("Made the robot")
+    assert a.jargon[0].term == "diffusion policy"
+
+
+def test_digest_item_carries_whats_new_and_jargon(make_paper):
+    whats_new = "First to run the whole thing in one step."
+    jargon = [JargonTerm(term="distillation", explanation="Training a small fast model to copy a slow one.")]
+    item = DigestItem(
+        paper=make_paper(),
+        assessment=PaperAssessment(
+            include=True, relevance=9, actionability=8, impact_vs_effort=7,
+            whats_new=whats_new, jargon=jargon,
+        ),
+        whats_new=whats_new,
+        jargon=jargon,
+    )
+    assert item.whats_new == whats_new
+    assert item.jargon == jargon
+    assert item.assessment.whats_new == whats_new
+    assert item.assessment.jargon == jargon
+
+
+def test_digest_item_whats_new_and_jargon_default_empty(make_paper):
+    item = DigestItem(
+        paper=make_paper(),
+        assessment=PaperAssessment(include=True, relevance=9, actionability=8, impact_vs_effort=7),
+    )
+    assert item.whats_new == ""
+    assert item.jargon == []
 
 
 def test_component_area_holds_status_and_needs():

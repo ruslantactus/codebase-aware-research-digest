@@ -6,6 +6,7 @@ from research_digest.analyzer import analyze_papers
 from research_digest.config import FilterConfig
 from research_digest.models import (
     ComponentArea,
+    JargonTerm,
     PaperAssessment,
     ProjectProfile,
     TriageBatch,
@@ -240,6 +241,56 @@ def test_analyze_threads_helps_with_onto_digest_item(fake_backend_factory, make_
     by_id = {i.paper.arxiv_id: i.helps_with for i in items}
     assert by_id["2507.00001"] == ["sim-to-real pipeline", "slow sampling"]
     assert by_id["2507.00002"] == []
+
+
+def test_analysis_system_prompt_pins_whats_new_instruction(fake_backend_factory, make_paper):
+    backend = fake_backend_factory([_assessment()])
+    analyze_papers(
+        backend, model="m", profile=PROFILE, papers=[make_paper()], filter_cfg=FilterConfig()
+    )
+    system = backend.calls[0]["system"]
+    assert "whats_new: 1-2 short sentences" in system
+    assert "what this paper did that nobody did before" in system
+    assert "smart engineer OUTSIDE this subfield gets it instantly" in system
+    assert "everyday words, no acronyms" in system
+    # the style example survives verbatim
+    assert "consistency-distilled diffusion policy head" in system
+    assert "in a single step instead of dozens" in system
+
+
+def test_analysis_system_prompt_pins_jargon_marking_rules(fake_backend_factory, make_paper):
+    backend = fake_backend_factory([_assessment()])
+    analyze_papers(
+        backend, model="m", profile=PROFILE, papers=[make_paper()], filter_cfg=FilterConfig()
+    )
+    system = backend.calls[0]["system"]
+    # plain-language mandate covers every prose field
+    assert "whats_new, what_it_is, the why_it_matters" in system
+    assert "expand acronyms on first use" in system
+    # double-bracket marking rule
+    assert "wrap it in double square brackets like [[inverse kinematics]]" in system
+    # every marked term needs a grounded, non-circular jargon entry
+    assert "every marked term MUST have a jargon entry" in system
+    assert "grounded in what the paper/abstract actually means" in system
+    assert "never a circular definition" in system
+    assert "not mark more than ~5 terms per paper" in system
+
+
+def test_analyze_threads_whats_new_and_jargon_onto_digest_item(fake_backend_factory, make_paper):
+    papers = [make_paper("2507.00001"), make_paper("2507.00002")]
+    jargon = [JargonTerm(term="consistency model", explanation="A model that jumps to the answer in one step.")]
+    backend = fake_backend_factory([
+        _assessment(whats_new="Cut decision time from dozens of steps to one.", jargon=jargon),
+        _assessment(),  # model returned neither
+    ])
+    items, _ = analyze_papers(
+        backend, model="m", profile=PROFILE, papers=papers, filter_cfg=FilterConfig()
+    )
+    by_id = {i.paper.arxiv_id: i for i in items}
+    assert by_id["2507.00001"].whats_new == "Cut decision time from dozens of steps to one."
+    assert by_id["2507.00001"].jargon == jargon
+    assert by_id["2507.00002"].whats_new == ""
+    assert by_id["2507.00002"].jargon == []
 
 
 def test_analysis_system_prompt_judges_against_roadmap(fake_backend_factory, make_paper):

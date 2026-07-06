@@ -4,6 +4,14 @@ from __future__ import annotations
 from .models import Digest, DigestItem
 
 
+def _strip_markers(text: str) -> str:
+    """Drop the [[ ]] jargon markers for the flat markdown file — the term
+    itself stays. The JSON sibling keeps the raw markers plus the jargon list
+    so the web UI can underline terms and show click-to-explain dialogs. A
+    marked term with no matching jargon entry still renders (brackets gone)."""
+    return (text or "").replace("[[", "").replace("]]", "")
+
+
 def _section(label: str, text: str) -> list[str]:
     """One labeled section. The model emits '- ' bullet lines for the why/how
     fields; render those as a real markdown list under the bold label. Prose
@@ -29,15 +37,23 @@ def _render_item(index: int, item: DigestItem) -> str:
         "",
     ]
     if a.helps_with:
-        lines.append("**Helps with:** " + " · ".join(a.helps_with))
+        lines.append("**Helps with:** " + " · ".join(_strip_markers(c) for c in a.helps_with))
         lines.append("")
-    lines += _section("What it is", a.what_it_is)
-    lines += _section("Why it matters to us", a.why_it_matters)
-    lines += _section("How to try it", a.how_to_try)
+    if a.whats_new:
+        lines.append(f"**What's new:** {_strip_markers(a.whats_new)}")
+        lines.append("")
+    lines += _section("What it is", _strip_markers(a.what_it_is))
+    lines += _section("Why it matters to us", _strip_markers(a.why_it_matters))
+    lines += _section("How to try it", _strip_markers(a.how_to_try))
     if a.evidence:
-        lines.append("**Why this was suggested:** " + "; ".join(a.evidence))
+        lines.append("**Why this was suggested:** " + "; ".join(_strip_markers(e) for e in a.evidence))
         lines.append("")
     lines.append("**Links:** " + " · ".join(links))
+    if a.jargon:
+        lines.append("")
+        lines.append("**Terms:** " + " · ".join(
+            f"{_strip_markers(j.term)} — {_strip_markers(j.explanation)}" for j in a.jargon
+        ))
     return "\n".join(lines)
 
 

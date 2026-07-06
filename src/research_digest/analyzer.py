@@ -22,6 +22,11 @@ relevance to the field is NOT enough.
 
 When including a paper, write for an engineer on this team. Be concise and scannable — short \
 bullets, not prose paragraphs:
+- whats_new: 1-2 short sentences stating specifically what this paper did that nobody did before, \
+written so a smart engineer OUTSIDE this subfield gets it instantly — everyday words, no acronyms, \
+no method names. Instead of "proposes a consistency-distilled diffusion policy head", say "found a \
+way to make the robot decide its next movements in a single step instead of dozens, so it reacts \
+much faster".
 - what_it_is: at most 2 short sentences on the paper's core idea and result.
 - why_it_matters: 2-4 bullet lines, each starting with "- ", each tying the paper to exactly ONE \
 named profile item — the pain point, issue, focus area, component need, or next step it addresses. \
@@ -38,6 +43,13 @@ reference actual profile items, not generic topics.
 - evidence: list the profile items (pain points, issues, file paths, focus areas, component needs, \
 next steps) that drove this recommendation, so the team can see why it was suggested.
 - code_url: if the abstract or comment mentions released code, put the URL here; otherwise null.
+
+Plain language everywhere: write every prose field (whats_new, what_it_is, the why_it_matters \
+bullets, the how_to_try bullets) with everyday words; expand acronyms on first use. If a technical \
+term is genuinely unavoidable, wrap it in double square brackets like [[inverse kinematics]] and \
+add an entry to `jargon` — every marked term MUST have a jargon entry, with an explanation of 1-2 \
+plain sentences grounded in what the paper/abstract actually means by the term, never a circular \
+definition. Do not mark more than ~5 terms per paper, and do not mark common words.
 
 When the prompt lists papers the team has ADOPTED (in active use in the codebase), treat them as \
 lineage: if a candidate paper extends, improves on, or builds on an adopted paper, say so explicitly \
@@ -135,7 +147,8 @@ def analyze_papers(
         items.append(
             DigestItem(
                 paper=paper, assessment=assessment, project_url=paper.project_url,
-                helps_with=assessment.helps_with,
+                helps_with=assessment.helps_with, whats_new=assessment.whats_new,
+                jargon=assessment.jargon,
             )
         )
     if papers and len(failed_ids) == len(papers):

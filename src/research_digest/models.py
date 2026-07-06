@@ -111,6 +111,14 @@ class TriageBatch(BaseModel):
     results: list[TriageResult] = Field(default_factory=list)
 
 
+class JargonTerm(BaseModel):
+    """One unavoidable technical term, marked [[like this]] in prose, with a
+    plain-language explanation drawn from the paper itself."""
+
+    term: str
+    explanation: str
+
+
 class PaperAssessment(BaseModel):
     """Deep per-paper verdict + annotation (Stages 3-4)."""
 
@@ -118,11 +126,15 @@ class PaperAssessment(BaseModel):
     relevance: int = Field(ge=0, le=10)
     actionability: int = Field(ge=0, le=10)
     impact_vs_effort: int = Field(ge=0, le=10)
+    # plain-language statement of what the paper did that nobody did before
+    whats_new: str = ""
     what_it_is: str = ""
     why_it_matters: str = ""
     how_to_try: str = ""
     # 2-5 short chips naming the specific profile item each paper advances
     helps_with: list[str] = Field(default_factory=list)
+    # explanations for terms marked [[like this]] in the prose fields
+    jargon: list[JargonTerm] = Field(default_factory=list)
     evidence: list[str] = Field(default_factory=list)
     code_url: Optional[str] = None
 
@@ -136,6 +148,8 @@ class DigestItem(BaseModel):
     assessment: PaperAssessment
     project_url: Optional[str] = None
     helps_with: list[str] = Field(default_factory=list)  # mirrored from the assessment
+    whats_new: str = ""  # mirrored from the assessment
+    jargon: list[JargonTerm] = Field(default_factory=list)  # mirrored from the assessment
 
 
 class Digest(BaseModel):

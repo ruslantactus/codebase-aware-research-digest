@@ -5,7 +5,7 @@ from research_digest.config import Config
 from research_digest.deliver import deliver, write_digest
 from research_digest.digest import render_digest
 from research_digest.memory import Memory
-from research_digest.models import Digest, DigestItem, PaperAssessment
+from research_digest.models import Digest, DigestItem, JargonTerm, PaperAssessment
 
 
 def test_memory_roundtrip_and_filtering(tmp_path, make_paper):
@@ -90,6 +90,154 @@ def test_render_omits_helps_with_when_empty(make_paper):
     )
     md = render_digest(_digest([item]))
     assert "**Helps with:**" not in md
+
+
+def test_render_whats_new_after_helps_with(make_paper):
+    item = DigestItem(
+        paper=make_paper(title="One-Step Policies"),
+        assessment=PaperAssessment(
+            include=True, relevance=9, actionability=8, impact_vs_effort=7,
+            whats_new="Made the robot pick its next moves in one step instead of dozens.",
+            what_it_is="Distills the sampler.",
+            helps_with=["slow sampling"],
+        ),
+    )
+    md = render_digest(_digest([item]))
+    assert (
+        "**What's new:** Made the robot pick its next moves in one step instead of dozens."
+    ) in md
+    # sits between the Helps-with line and the what-it-is section
+    assert md.index("**Helps with:**") < md.index("**What's new:**") < md.index("**What it is:**")
+
+
+def test_render_whats_new_without_helps_with_follows_scores(make_paper):
+    item = DigestItem(
+        paper=make_paper(title="No Chips"),
+        assessment=PaperAssessment(
+            include=True, relevance=8, actionability=7, impact_vs_effort=6,
+            whats_new="First to do the whole thing on one camera.",
+        ),
+    )
+    md = render_digest(_digest([item]))
+    assert "**What's new:** First to do the whole thing on one camera." in md
+    assert md.index("**Scores:**") < md.index("**What's new:**") < md.index("**What it is:**")
+
+
+def test_render_omits_whats_new_when_empty(make_paper):
+    item = DigestItem(
+        paper=make_paper(),
+        assessment=PaperAssessment(
+            include=True, relevance=8, actionability=7, impact_vs_effort=6,
+        ),
+    )
+    md = render_digest(_digest([item]))
+    assert "**What's new:**" not in md
+
+
+def test_render_strips_jargon_markers_in_every_field(make_paper):
+    item = DigestItem(
+        paper=make_paper(title="Marked Up"),
+        assessment=PaperAssessment(
+            include=True, relevance=9, actionability=8, impact_vs_effort=7,
+            whats_new="Solves [[inverse kinematics]] in one pass.",
+            what_it_is="A [[consistency model]] for arms.",
+            why_it_matters=(
+                "- Cuts the slow sampling pain via [[distillation]]\n"
+                "- Helps the [[domain randomization]] next step"
+            ),
+            how_to_try=(
+                "- Swap the [[sampler]] in policy/act_head.py\n"
+                "- Drops into PyTorch"
+            ),
+            jargon=[
+                JargonTerm(term="inverse kinematics", explanation="Working back from hand position to joint angles."),
+                JargonTerm(term="consistency model", explanation="Jumps to the answer in one step."),
+            ],
+        ),
+    )
+    md = render_digest(_digest([item]))
+    assert "[[" not in md and "]]" not in md
+    # the terms themselves survive, brackets gone — including inside bullets
+    assert "**What's new:** Solves inverse kinematics in one pass." in md
+    assert "**What it is:** A consistency model for arms." in md
+    assert "- Cuts the slow sampling pain via distillation" in md
+    assert "- Helps the domain randomization next step" in md
+    assert "- Swap the sampler in policy/act_head.py" in md
+
+
+def test_render_terms_line_from_jargon_entries(make_paper):
+    item = DigestItem(
+        paper=make_paper(title="With Terms"),
+        assessment=PaperAssessment(
+            include=True, relevance=9, actionability=8, impact_vs_effort=7,
+            what_it_is="Uses [[inverse kinematics]] and [[distillation]].",
+            jargon=[
+                JargonTerm(term="inverse kinematics", explanation="Working back from hand position to joint angles."),
+                JargonTerm(term="distillation", explanation="Training a small fast model to copy a slow one."),
+            ],
+        ),
+    )
+    md = render_digest(_digest([item]))
+    assert (
+        "**Terms:** inverse kinematics — Working back from hand position to joint angles. · "
+        "distillation — Training a small fast model to copy a slow one."
+    ) in md
+    # the Terms line closes out the item, after the links
+    assert md.index("**Links:**") < md.index("**Terms:**")
+
+
+def test_render_omits_terms_line_when_no_jargon(make_paper):
+    item = DigestItem(
+        paper=make_paper(),
+        assessment=PaperAssessment(
+            include=True, relevance=8, actionability=7, impact_vs_effort=6,
+            what_it_is="Plain prose, no marks.",
+        ),
+    )
+    md = render_digest(_digest([item]))
+    assert "**Terms:**" not in md
+
+
+def test_render_unmatched_marker_still_renders(make_paper):
+    item = DigestItem(
+        paper=make_paper(title="Orphan Marker"),
+        assessment=PaperAssessment(
+            include=True, relevance=8, actionability=7, impact_vs_effort=6,
+            what_it_is="Relies on [[proprioception]] only.",  # no jargon entry for it
+        ),
+    )
+    md = render_digest(_digest([item]))  # must not crash
+    assert "**What it is:** Relies on proprioception only." in md
+    assert "[[" not in md and "]]" not in md
+    assert "**Terms:**" not in md
+
+
+def test_write_digest_json_keeps_raw_markers_and_jargon(tmp_path, make_paper):
+    # The web UI consumes the JSON sibling: markers and the jargon list must
+    # survive untouched even though the markdown file strips them.
+    item = DigestItem(
+        paper=make_paper(),
+        assessment=PaperAssessment(
+            include=True, relevance=9, actionability=8, impact_vs_effort=7,
+            whats_new="Solves [[inverse kinematics]] in one pass.",
+            jargon=[JargonTerm(term="inverse kinematics", explanation="Joint angles from hand position.")],
+        ),
+        whats_new="Solves [[inverse kinematics]] in one pass.",
+        jargon=[JargonTerm(term="inverse kinematics", explanation="Joint angles from hand position.")],
+    )
+    d = _digest([item])
+    path = write_digest(render_digest(d), d, tmp_path / "out")
+    assert "[[" not in path.read_text(encoding="utf-8")  # markdown stripped
+    data = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+    got = data["items"][0]
+    assert got["assessment"]["whats_new"] == "Solves [[inverse kinematics]] in one pass."
+    assert got["whats_new"] == "Solves [[inverse kinematics]] in one pass."
+    assert got["assessment"]["jargon"] == [
+        {"term": "inverse kinematics", "explanation": "Joint angles from hand position."}
+    ]
+    assert got["jargon"] == [
+        {"term": "inverse kinematics", "explanation": "Joint angles from hand position."}
+    ]
 
 
 def test_render_bullet_fields_become_markdown_lists(make_paper):

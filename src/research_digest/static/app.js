@@ -3,7 +3,10 @@
  * All API-derived text is inserted via textContent / createTextNode.
  * The single exception is the backend-rendered `legacy_html` field of a
  * timeline day, which is trusted and rendered into a styled article container.
- * External hrefs are only emitted after http(s) sanitization (httpUrl).
+ * External hrefs are only emitted after http(s) sanitization (httpUrl);
+ * the jargon-popover search link is a fixed prefix + encodeURIComponent(term).
+ * [[term]] markers in new-format prose fields become click-to-explain
+ * buttons — still built node-by-node, never via innerHTML.
  */
 'use strict';
 
@@ -199,8 +202,9 @@ function httpUrl(value) {
   return /^https?:\/\//i.test(trimmed) ? trimmed : null;
 }
 
-/** Paragraph-preserving prose renderer (blank line = paragraph, \n = line break). */
-function prose(text) {
+/** Paragraph-preserving prose renderer (blank line = paragraph, \n = line break).
+ * With a `jargon` map, [[term]] markers become click-to-explain buttons. */
+function prose(text, jargon) {
   const wrap = el('div', { class: 'prose' });
   const paragraphs = String(text).split(/\n{2,}/);
   for (const paragraph of paragraphs) {
@@ -208,7 +212,7 @@ function prose(text) {
     const p = el('p');
     paragraph.split('\n').forEach((line, i) => {
       if (i > 0) p.append(el('br'));
-      p.append(document.createTextNode(line));
+      p.append(...inlineNodes(line, jargon));
     });
     wrap.append(p);
   }
@@ -218,11 +222,12 @@ function prose(text) {
 /**
  * Bullet-aware renderer: consecutive "- " lines become a real <ul>,
  * other non-empty lines become paragraphs. Falls back to prose() when
- * the text has no bullet lines at all.
+ * the text has no bullet lines at all. `jargon` (optional) enables
+ * [[term]] markers inside paragraphs and bullet lines alike.
  */
-function bullets(text) {
+function bullets(text, jargon) {
   const lines = String(text).split('\n');
-  if (!lines.some((l) => /^\s*-\s+\S/.test(l))) return prose(text);
+  if (!lines.some((l) => /^\s*-\s+\S/.test(l))) return prose(text, jargon);
   const wrap = el('div', { class: 'prose' });
   let list = null;
   for (const raw of lines) {
@@ -234,13 +239,148 @@ function bullets(text) {
         list = el('ul', { class: 'bullet-list' });
         wrap.append(list);
       }
-      list.append(el('li', null, m[1]));
+      list.append(el('li', null, inlineNodes(m[1], jargon)));
     } else {
       list = null;
-      wrap.append(el('p', null, line));
+      wrap.append(el('p', null, inlineNodes(line, jargon)));
     }
   }
   return wrap;
+}
+
+/* ======================================================================
+ * Jargon — [[term]] markers become click-to-explain popover buttons
+ * ==================================================================== */
+
+const JARGON_RE = /\[\[([^[\]]*)\]\]/g;
+
+/**
+ * One line of prose → array of nodes. Without a jargon map — or without
+ * markers — this is a single text node, identical to the old rendering.
+ * Brackets are never shown; the bare term becomes a <button>.
+ */
+function inlineNodes(line, jargon) {
+  const text = String(line);
+  if (!jargon || text.indexOf('[[') === -1) return [document.createTextNode(text)];
+  const nodes = [];
+  let last = 0;
+  JARGON_RE.lastIndex = 0;
+  let m;
+  while ((m = JARGON_RE.exec(text)) !== null) {
+    if (m.index > last) nodes.push(document.createTextNode(text.slice(last, m.index)));
+    const term = m[1].trim();
+    if (term) nodes.push(jargonButton(term, jargon));
+    else nodes.push(document.createTextNode(m[0])); // empty [[ ]] — leave literal
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) nodes.push(document.createTextNode(text.slice(last)));
+  return nodes;
+}
+
+/** Map of lowercased term → explanation for one digest item (may be empty). */
+function jargonMap(item) {
+  const map = new Map();
+  const raw = probe(item, ['jargon', 'jargon_terms']);
+  if (!Array.isArray(raw)) return map;
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const term = typeof entry.term === 'string' ? entry.term.trim() : '';
+    if (!term) continue;
+    const explanation = typeof entry.explanation === 'string' ? entry.explanation.trim() : '';
+    if (!map.has(term.toLowerCase())) map.set(term.toLowerCase(), explanation);
+  }
+  return map;
+}
+
+function jargonButton(term, jargon) {
+  const btn = el('button', {
+    class: 'jargon-term',
+    type: 'button',
+    'aria-haspopup': 'dialog',
+    'aria-expanded': 'false',
+    title: 'What does this mean?',
+  }, term);
+  btn.addEventListener('click', () => toggleJargonPopover(btn, term, jargon));
+  return btn;
+}
+
+/* ---------- popover (one at a time, anchored to the clicked term) ---------- */
+
+let jargonPop = null; // { node, anchor }
+
+function closeJargonPopover(returnFocus) {
+  if (!jargonPop) return;
+  const { node, anchor } = jargonPop;
+  jargonPop = null;
+  node.remove();
+  if (anchor) {
+    anchor.setAttribute('aria-expanded', 'false');
+    if (returnFocus && typeof anchor.focus === 'function') anchor.focus();
+  }
+}
+
+function toggleJargonPopover(anchor, term, jargon) {
+  if (jargonPop && jargonPop.anchor === anchor) {
+    closeJargonPopover(true); // clicking the open term again closes it
+    return;
+  }
+  closeJargonPopover(false); // one popover at a time
+  openJargonPopover(anchor, term, jargon);
+}
+
+function openJargonPopover(anchor, term, jargon) {
+  const explanation = jargon && typeof jargon.get === 'function' ? jargon.get(term.toLowerCase()) : null;
+  const body = present(explanation)
+    ? el('p', { class: 'jargon-pop-text' }, explanation)
+    : el('p', { class: 'jargon-pop-text jargon-pop-missing' }, 'No explanation available');
+  const search = el('a', {
+    class: 'jargon-pop-search',
+    href: 'https://www.google.com/search?q=' + encodeURIComponent(term),
+    target: '_blank',
+    rel: 'noopener noreferrer',
+  }, 'search the web ↗');
+  const pop = el('div', { class: 'jargon-pop', role: 'dialog', 'aria-label': term, tabindex: '-1' },
+    el('h4', { class: 'jargon-pop-term' }, term),
+    body,
+    el('div', { class: 'jargon-pop-foot' }, search));
+  document.body.append(pop);
+  jargonPop = { node: pop, anchor };
+  anchor.setAttribute('aria-expanded', 'true');
+  positionJargonPopover(pop, anchor);
+  if (typeof pop.focus === 'function') pop.focus(); // Tab reaches the search link
+}
+
+/** Above the term by default; flips below near the viewport top; clamped
+ * horizontally so it never leaves the viewport. */
+function positionJargonPopover(pop, anchor) {
+  if (typeof anchor.getBoundingClientRect !== 'function') return; // non-browser test DOM
+  const a = anchor.getBoundingClientRect();
+  const margin = 8;
+  const gap = 9; // caret + breathing room
+  const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+  const w = pop.offsetWidth || 300;
+  const h = pop.offsetHeight || 120;
+  let left = a.left + a.width / 2 - w / 2;
+  left = Math.max(margin, Math.min(left, vw - w - margin));
+  let top = a.top - h - gap;
+  const below = top < margin;
+  if (below) top = a.bottom + gap;
+  pop.classList.toggle('below', below);
+  pop.style.left = Math.round(left) + 'px';
+  pop.style.top = Math.round(top) + 'px';
+  // caret keeps pointing at the term even when the popover body is clamped
+  const arrowX = Math.max(14, Math.min(a.left + a.width / 2 - left, w - 14));
+  pop.style.setProperty('--arrow-left', Math.round(arrowX) + 'px');
+}
+
+/** Any scroll outside the popover dismisses it (capture catches inner panes). */
+function onAnyScroll(event) {
+  if (!jargonPop) return;
+  const target = event ? event.target : null;
+  if (target && target instanceof Node
+      && typeof jargonPop.node.contains === 'function'
+      && jargonPop.node.contains(target)) return;
+  closeJargonPopover(false);
 }
 
 function fmtDate(value, dateOnly) {
@@ -721,6 +861,7 @@ function trapConsentFocus(event) {
 async function loadTimeline() {
   const host = $('#timeline');
   if (!host) return;
+  closeJargonPopover(false); // its anchor is about to be replaced
   host.replaceChildren(loadingBlock('Loading digest timeline…'));
   let data;
   try {
@@ -868,6 +1009,18 @@ function paperCard(item) {
   }
   if (meters.childElementCount > 0) card.append(meters);
 
+  /* jargon lookup for this item's prose fields (empty map on old items) */
+  const jargon = jargonMap(item);
+
+  /* "What's new" — the takeaway, directly under the title/score row.
+   * Omitted entirely when the field is absent or empty (old items). */
+  const whatsNew = probe(item, ['whats_new', 'whats_new_summary']);
+  if (typeof whatsNew === 'string' && whatsNew.trim()) {
+    card.append(el('div', { class: 'whats-new' },
+      el('span', { class: 'whats-new-label' }, 'What’s new'),
+      el('div', { class: 'whats-new-text' }, bullets(whatsNew, jargon))));
+  }
+
   /* "Helps with" chips — what this paper specifically advances */
   const helps = probe(item, ['helps_with', 'helps', 'advances']);
   if (Array.isArray(helps)) {
@@ -882,7 +1035,7 @@ function paperCard(item) {
   /* what it is — the lead */
   const what = probe(item, ['what_it_is', 'what', 'description']);
   if (typeof what === 'string' && what.trim()) {
-    card.append(el('div', { class: 'paper-lead' }, bullets(what)));
+    card.append(el('div', { class: 'paper-lead' }, bullets(what, jargon)));
   }
 
   /* why it matters */
@@ -890,7 +1043,7 @@ function paperCard(item) {
   if (typeof why === 'string' && why.trim()) {
     card.append(el('section', { class: 'paper-section' },
       el('h4', null, 'Why it matters'),
-      bullets(why)));
+      bullets(why, jargon)));
   }
 
   /* how to try it — collapsed by default */
@@ -898,7 +1051,7 @@ function paperCard(item) {
   if (typeof how === 'string' && how.trim()) {
     card.append(el('details', { class: 'paper-fold' },
       el('summary', null, 'How to try it'),
-      el('div', { class: 'fold-body' }, bullets(how))));
+      el('div', { class: 'fold-body' }, bullets(how, jargon))));
   }
 
   /* optional abstract — collapsed */
@@ -1568,18 +1721,24 @@ function usageMiniTable(nameHeader, entries) {
  * ==================================================================== */
 
 function onDocumentClick(event) {
+  const target = event ? event.target : null;
+  const within = (node) => node && target && typeof node.contains === 'function' && node.contains(target);
+  // jargon popover: clicks outside it (and outside its anchor term) dismiss it;
+  // clicking the anchor itself is the toggle's job, not ours
+  if (jargonPop && !within(jargonPop.node) && !within(jargonPop.anchor)) {
+    closeJargonPopover(false);
+  }
   if (!state.menuOpen) return;
   const menu = $('#project-menu');
   const btn = $('#project-menu-btn');
-  const target = event.target;
-  const within = (node) => node && target && typeof node.contains === 'function' && node.contains(target);
   if (within(menu) || within(btn) || target === menu || target === btn) return;
   closeProjectMenu();
 }
 
 function onDocumentKeydown(event) {
   if (event.key === 'Escape') {
-    if (state.consentOpen) denyConsent();
+    if (jargonPop) closeJargonPopover(true); // focus returns to the term
+    else if (state.consentOpen) denyConsent();
     else if (state.modalOpen) closeNewProjectModal();
     else if (state.menuOpen) closeProjectMenu();
   }
@@ -1598,6 +1757,9 @@ function init() {
   $('#project-menu-btn').addEventListener('click', toggleProjectMenu);
   document.addEventListener('click', onDocumentClick);
   document.addEventListener('keydown', onDocumentKeydown);
+
+  /* jargon popover dismissal on any timeline/page scroll (capture: inner panes too) */
+  document.addEventListener('scroll', onAnyScroll, true);
 
   /* new-project modal */
   const backdrop = $('#modal-backdrop');
