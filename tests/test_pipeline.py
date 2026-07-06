@@ -1,5 +1,7 @@
 from datetime import datetime, timezone
 
+import pytest
+
 from research_digest import pipeline
 from research_digest.config import Config
 from research_digest.memory import Memory
@@ -297,6 +299,45 @@ def test_hf_source_disabled_skips_fetch(tmp_path, monkeypatch, fake_backend_fact
     monkeypatch.setattr(pipeline, "fetch_daily_papers", fail)
     path = pipeline.run_pipeline(cfg, dry_run=True, backend=fake_backend_factory([]))
     assert path is None
+
+
+def test_stop_requested_cancels_before_llm_stages(
+    tmp_path, monkeypatch, fake_backend_factory, make_paper
+):
+    cfg = _seed(tmp_path, monkeypatch, make_paper)
+    # An empty backend proves no LLM call happens before the cancellation.
+    with pytest.raises(pipeline.RunCancelled, match="Stage 2"):
+        pipeline.run_pipeline(
+            cfg, backend=fake_backend_factory([]), stop_requested=lambda: True
+        )
+    assert not (tmp_path / "digests").exists()  # no digest written
+    assert Memory.load(cfg.state_dir).seen_count == 0  # nothing marked seen
+
+
+def test_stop_between_stages_skips_remaining_llm_calls(
+    tmp_path, monkeypatch, fake_backend_factory, make_paper
+):
+    # Stop flips true after triage: the run aborts before deep assessment,
+    # writes nothing, and leaves every paper unseen for a full retry.
+    cfg = _seed(tmp_path, monkeypatch, make_paper)
+    backend = fake_backend_factory(
+        [
+            TriageBatch(
+                results=[
+                    TriageResult(arxiv_id="2507.00001", score=9, reason="hit"),
+                    TriageResult(arxiv_id="2507.00002", score=2, reason="miss"),
+                ]
+            ),
+            # no assessment queued: reaching Stage 4 would exhaust the backend
+        ]
+    )
+    answers = iter([False, False, True])  # stage-2, stage-3, stage-4 checkpoints
+    with pytest.raises(pipeline.RunCancelled, match="Stage 4"):
+        pipeline.run_pipeline(
+            cfg, backend=backend, stop_requested=lambda: next(answers)
+        )
+    assert not (tmp_path / "digests").exists()
+    assert Memory.load(cfg.state_dir).seen_count == 0  # triaged papers retried too
 
 
 def test_same_day_rerun_with_new_papers_writes_suffixed_digest(

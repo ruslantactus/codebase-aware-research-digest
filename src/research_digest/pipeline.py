@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from . import llm
 from .analyzer import analyze_papers
@@ -20,6 +20,16 @@ from .repo_reader import read_repos
 from .triage import triage_papers
 
 log = logging.getLogger(__name__)
+
+
+class RunCancelled(Exception):
+    """A stop was requested mid-run; raised at the next stage boundary.
+
+    Cancellation is cooperative: whatever is currently in flight (one fetch
+    or one batch of LLM calls) completes, then the run aborts before the next
+    stage starts. A cancelled run writes no digest and marks nothing as seen,
+    so every unjudged paper is retried in full on the next run.
+    """
 
 
 def _merge_papers(arxiv_papers: list[Paper], hf_papers: list[Paper]) -> list[Paper]:
@@ -55,8 +65,20 @@ def run_pipeline(
     dry_run: bool = False,
     backend=None,
     now: Optional[datetime] = None,
+    stop_requested: Optional[Callable[[], bool]] = None,
 ) -> Optional[Path]:
-    """Run Stage 1-4 once. Returns the digest path, or None on dry runs."""
+    """Run Stage 1-4 once. Returns the digest path, or None on dry runs.
+
+    `stop_requested` (e.g. the UI's stop button) is polled at each stage
+    boundary; when it returns True the run raises RunCancelled instead of
+    starting the next stage.
+    """
+
+    def _check_stop(stage: str) -> None:
+        if stop_requested is not None and stop_requested():
+            log.info("Stop requested — aborting before %s", stage)
+            raise RunCancelled(f"stopped before {stage}")
+
     now = now or datetime.now(timezone.utc)
     run_date = now.date()
     memory = Memory.load(config.state_dir)
@@ -127,6 +149,7 @@ def run_pipeline(
         )
         return deliver(render_digest(digest), digest, config)
 
+    _check_stop("Stage 2 (project profile)")
     if backend is None:
         backend = llm.get_backend(config)
 
@@ -146,6 +169,7 @@ def run_pipeline(
     triaged = []
     scored_ids: set = set()
     if unseen:
+        _check_stop("Stage 3 (triage)")
         log.info("Stage 3 — triaging %d papers…", len(unseen))
         triaged, scored_ids = triage_papers(
             backend,
@@ -159,6 +183,7 @@ def run_pipeline(
     items = []
     failed_ids: set = set()
     if triaged:
+        _check_stop("Stage 4 (deep assessment)")
         log.info("Stage 4 — deep-assessing %d candidate(s)…", len(triaged))
         items, failed_ids = analyze_papers(
             backend,

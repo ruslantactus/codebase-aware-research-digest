@@ -114,7 +114,10 @@ browser — no terminal needed after that:
   "Helps with" chips naming the component or pain point a paper advances,
   score meters, bulleted why-it-matters / how-to-try, evidence, links, and
   👍 / 👎 / ★ Adopted rating buttons. The "Run today's digest" button and
-  its live log live at the top of this page.
+  its live log live at the top of this page; a Stop button cancels an
+  in-flight run at the next stage boundary (the stage currently talking to
+  the model finishes first — a stopped run writes nothing and marks nothing
+  as seen, so the next run retries everything from scratch).
 - **Projects** — the project name (top-left) is a dropdown: switch between
   projects or create a new one (name, repos, categories) without touching
   the terminal; each project keeps its own profile, memory, and timeline.

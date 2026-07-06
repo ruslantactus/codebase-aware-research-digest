@@ -275,7 +275,7 @@ def test_run_endpoint_lifecycle(client, monkeypatch):
     started, release = threading.Event(), threading.Event()
     calls = {}
 
-    def fake_run_pipeline(config, *, refresh_profile=False):
+    def fake_run_pipeline(config, *, refresh_profile=False, stop_requested=None):
         calls["refresh_profile"] = refresh_profile
         calls["project"] = config.project.name
         logging.getLogger("research_digest.pipeline").info("Stage 1 — fetching…")
@@ -313,7 +313,7 @@ def test_run_endpoint_lifecycle(client, monkeypatch):
 
 
 def test_run_endpoint_reports_error_result(client, monkeypatch):
-    def fake_run_pipeline(config, *, refresh_profile=False):
+    def fake_run_pipeline(config, *, refresh_profile=False, stop_requested=None):
         raise RuntimeError("Claude Code CLI exited\nwith code 1")
 
     monkeypatch.setattr(webapp, "run_pipeline", fake_run_pipeline)
@@ -325,6 +325,60 @@ def test_run_endpoint_reports_error_result(client, monkeypatch):
     # the slot is free again
     assert client.post("/api/run", json={}).status_code == 202
     _wait_for(lambda: client.get("/api/run/log").json()["result"] is not None)
+
+
+# --- stop endpoint --------------------------------------------------------------
+
+
+def test_stop_endpoint_409_when_idle(client):
+    resp = client.post("/api/run/stop")
+    assert resp.status_code == 409
+    assert resp.json() == {"error": "no run in progress"}
+    assert client.post("/api/run/stop?project=nope").status_code == 404
+
+
+def test_stop_cancels_run_and_frees_slot(client, monkeypatch):
+    started, release = threading.Event(), threading.Event()
+
+    def fake_run_pipeline(config, *, refresh_profile=False, stop_requested=None):
+        started.set()
+        assert release.wait(timeout=5)  # hold the run while the test observes state
+        deadline = time.monotonic() + 5
+        while not stop_requested():  # what the real stage-boundary check polls
+            assert time.monotonic() < deadline, "stop flag never became visible"
+            time.sleep(0.01)
+        raise webapp.RunCancelled("stopped before Stage 3 (triage)")
+
+    monkeypatch.setattr(webapp, "run_pipeline", fake_run_pipeline)
+    assert client.post("/api/run", json={}).status_code == 202
+    assert started.wait(timeout=5)
+    assert client.get("/api/run/log").json()["stopping"] is False
+
+    resp = client.post("/api/run/stop")
+    assert resp.status_code == 202
+    assert resp.json() == {"stopping": True}
+    log = client.get("/api/run/log").json()
+    assert log["running"] is True
+    assert log["stopping"] is True  # job still winding down
+
+    release.set()
+    assert _wait_for(lambda: not client.get("/api/run/log").json()["running"])
+    log = client.get("/api/run/log").json()
+    assert log["result"] == "cancelled: stopped before Stage 3 (triage)"
+    assert log["stopping"] is False
+
+    # the slot is free again and the old stop flag does not leak into a new run
+    seen = {}
+
+    def next_run(config, *, refresh_profile=False, stop_requested=None):
+        seen["stop_at_start"] = stop_requested()
+        return None
+
+    monkeypatch.setattr(webapp, "run_pipeline", next_run)
+    assert client.post("/api/run", json={}).status_code == 202
+    assert _wait_for(lambda: client.get("/api/run/log").json()["result"] is not None)
+    assert client.get("/api/run/log").json()["result"] == "ok: no digest written"
+    assert seen["stop_at_start"] is False
 
 
 # --- profile endpoints ---------------------------------------------------------
@@ -570,7 +624,7 @@ def test_run_endpoint_uses_resolved_project_config(client, monkeypatch):
 
     seen = {}
 
-    def fake_run_pipeline(config, *, refresh_profile=False):
+    def fake_run_pipeline(config, *, refresh_profile=False, stop_requested=None):
         seen["project"] = config.project.name
         seen["output_dir"] = config.delivery.output_dir
         return None
@@ -706,7 +760,7 @@ def test_scheduler_trigger_runs_the_api_run_code_path(config_path, monkeypatch):
     app = webapp.create_app(config_path, start_scheduler=False)
     client = TestClient(app)
     monkeypatch.setattr(
-        webapp, "run_pipeline", lambda config, *, refresh_profile=False: None
+        webapp, "run_pipeline", lambda config, *, refresh_profile=False, stop_requested=None: None
     )
     assert app.state.scheduler.tick(now=datetime(2026, 7, 6, 9, 0)) is True
     assert _wait_for(lambda: client.get("/api/run/log").json()["result"] is not None)
@@ -770,7 +824,7 @@ def test_run_403_without_consent_before_spawning(client, rd_home, monkeypatch):
     # granting through the API unblocks the retry (the frontend's dialog flow)
     assert client.post("/api/consent").json() == {"ok": True}
     monkeypatch.setattr(
-        webapp, "run_pipeline", lambda config, *, refresh_profile=False: None
+        webapp, "run_pipeline", lambda config, *, refresh_profile=False, stop_requested=None: None
     )
     assert client.post("/api/run", json={}).status_code == 202
     assert _wait_for(lambda: client.get("/api/run/log").json()["result"] is not None)
@@ -780,7 +834,7 @@ def test_run_without_consent_api_backend_not_blocked(client, rd_home, monkeypatc
     _revoke_consent(rd_home)
     monkeypatch.setattr(webapp.llm, "would_use_claude_code", lambda config: False)
     monkeypatch.setattr(
-        webapp, "run_pipeline", lambda config, *, refresh_profile=False: None
+        webapp, "run_pipeline", lambda config, *, refresh_profile=False, stop_requested=None: None
     )
     assert client.post("/api/run", json={}).status_code == 202
     assert _wait_for(lambda: client.get("/api/run/log").json()["result"] is not None)
@@ -793,7 +847,7 @@ def test_run_with_consent_never_asks_backend_question(client, monkeypatch):
         lambda config: pytest.fail("must short-circuit on granted consent"),
     )
     monkeypatch.setattr(
-        webapp, "run_pipeline", lambda config, *, refresh_profile=False: None
+        webapp, "run_pipeline", lambda config, *, refresh_profile=False, stop_requested=None: None
     )
     assert client.post("/api/run", json={}).status_code == 202
     assert _wait_for(lambda: client.get("/api/run/log").json()["result"] is not None)
@@ -915,7 +969,7 @@ def test_run_log_reports_usage_delta_for_the_job(client, rd_home, monkeypatch):
         encoding="utf-8",
     )
 
-    def fake_run_pipeline(config, *, refresh_profile=False):
+    def fake_run_pipeline(config, *, refresh_profile=False, stop_requested=None):
         with usage_path.open("a", encoding="utf-8") as fh:
             fh.write(_usage_line(ts, "webproj", "claude-haiku-4-5", 10, 2, 0.25) + "\n")
             fh.write("garbage line\n")  # malformed lines don't break the delta

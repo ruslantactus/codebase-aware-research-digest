@@ -33,7 +33,7 @@ from . import llm
 from .config import Config, ConfigError, load_config
 from .llm import digest_home
 from .memory import Memory
-from .pipeline import run_pipeline
+from .pipeline import RunCancelled, run_pipeline
 from .profiler import get_profile, is_fresh, load_cached_profile
 from .repo_reader import read_repos
 from .templates import CONFIG_TEMPLATE
@@ -186,10 +186,16 @@ class RunState:
         self.project: Optional[str] = None  # which project the buffered log is for
         self.usage_start: Optional[int] = None  # usage-log line count at job start
         self.usage: Optional[dict] = None  # AGG-lite delta once the job completes
+        self.cancel = threading.Event()  # stop request for the current job
 
     @property
     def running(self) -> bool:
         return self.thread is not None and self.thread.is_alive()
+
+    @property
+    def stopping(self) -> bool:
+        """A stop has been requested for the still-running job."""
+        return self.running and self.cancel.is_set()
 
     def start(self, name: str, job, project: Optional[str] = None) -> bool:
         """Run `job` on a daemon thread; False when a job is already running."""
@@ -201,6 +207,7 @@ class RunState:
             self.project = project
             self.usage_start = _usage_line_count()
             self.usage = None
+            self.cancel = threading.Event()  # fresh flag; stops never leak forward
             self.thread = threading.Thread(target=job, name=name, daemon=True)
             self.thread.start()
             return True
@@ -235,6 +242,8 @@ def _run_captured(state: RunState, job) -> None:
         logger.setLevel(logging.INFO)  # uvicorn may leave the root at WARNING
     try:
         state.result = job()
+    except RunCancelled as exc:
+        state.result = "cancelled: " + " ".join(str(exc).split())
     except _EXPECTED_ERRORS as exc:
         state.result = "error: " + " ".join(str(exc).split())
     except Exception as exc:  # unexpected — still surface one line, not silence
@@ -667,7 +676,11 @@ def create_app(config_path: Path, start_scheduler: bool = True) -> FastAPI:
 
         def job() -> str:
             config = load_config(run_config_path)
-            path = run_pipeline(config, refresh_profile=refresh_profile)
+            path = run_pipeline(
+                config,
+                refresh_profile=refresh_profile,
+                stop_requested=RUN_STATE.cancel.is_set,
+            )
             return f"ok: {path}" if path else "ok: no digest written"
 
         return RUN_STATE.start(
@@ -716,11 +729,24 @@ def create_app(config_path: Path, start_scheduler: bool = True) -> FastAPI:
             return JSONResponse(status_code=409, content={"error": "run in progress"})
         return JSONResponse(status_code=202, content={"started": True})
 
+    @app.post("/api/run/stop")
+    def api_run_stop(project: Optional[str] = None):
+        """Request a stop of the in-flight job. Cancellation is cooperative:
+        pipeline runs abort at the next stage boundary (the stage currently
+        talking to the model finishes first); profile rebuilds are one LLM
+        call and simply run to completion."""
+        _resolve_config_path(project)  # only to 404 on unknown names
+        if not RUN_STATE.running:
+            return JSONResponse(status_code=409, content={"error": "no run in progress"})
+        RUN_STATE.cancel.set()
+        return JSONResponse(status_code=202, content={"stopping": True})
+
     @app.get("/api/run/log")
     def api_run_log(project: Optional[str] = None):
         _resolve_config_path(project)  # only to 404 on unknown names
         return {
             "running": RUN_STATE.running,
+            "stopping": RUN_STATE.stopping,  # stop requested, job winding down
             "lines": list(RUN_STATE.lines),
             "result": RUN_STATE.result,
             "project": RUN_STATE.project,
