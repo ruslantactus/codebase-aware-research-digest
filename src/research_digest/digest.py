@@ -32,6 +32,7 @@ def _render_item(index: int, item: DigestItem) -> str:
     lines = [
         f"## {index}. {p.title} (arXiv:{p.arxiv_id})",
         "",
+        f"**Published:** {p.published:%Y-%m-%d} · "
         f"**Scores:** relevance {a.relevance}/10 · actionability {a.actionability}/10 · "
         f"impact-vs-effort {a.impact_vs_effort}/10",
         "",

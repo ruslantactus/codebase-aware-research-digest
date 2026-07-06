@@ -60,6 +60,9 @@ def test_render_digest_with_items(make_paper):
     md = render_digest(_digest([item]))
     assert "# Research Digest — 2026-07-05" in md
     assert "Consistency Policies" in md
+    # publication date on the meta line, before the scores
+    assert "**Published:** 2026-07-04" in md
+    assert md.index("**Published:**") < md.index("**Scores:**")
     assert "relevance 9/10" in md
     assert "**What it is:**" in md
     assert "**How to try it:**" in md
