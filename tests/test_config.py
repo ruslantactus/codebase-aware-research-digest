@@ -132,3 +132,139 @@ def test_slack_webhook_from_env(monkeypatch):
     monkeypatch.setenv("HOOK", "https://hooks.slack.com/xyz")
     assert cfg.slack_webhook() == "https://hooks.slack.com/xyz"
     assert Config().slack_webhook() is None
+
+
+def test_legacy_delivery_block_defaults_email_and_notion_off(tmp_path):
+    p = tmp_path / "config.yaml"
+    p.write_text("delivery:\n  output_dir: out\n  slack_webhook_env: HOOK\n")
+    cfg = load_config(p)
+    assert cfg.delivery.email is None
+    assert cfg.delivery.notion is None
+
+
+def test_full_email_and_notion_blocks_parse(tmp_path):
+    p = tmp_path / "config.yaml"
+    p.write_text(
+        """
+delivery:
+  output_dir: out
+  email:
+    smtp_host: smtp.example.com
+    smtp_port: 465
+    starttls: false
+    username_env: SMTP_USER
+    password_env: SMTP_PASS
+    from_addr: digest@example.com
+    to: [a@example.com, b@example.com]
+  notion:
+    token_env: MY_NOTION_TOKEN
+    parent_page_id: abc123
+"""
+    )
+    cfg = load_config(p)
+    assert cfg.delivery.email.smtp_host == "smtp.example.com"
+    assert cfg.delivery.email.smtp_port == 465
+    assert cfg.delivery.email.starttls is False
+    assert cfg.delivery.email.to == ["a@example.com", "b@example.com"]
+    assert cfg.delivery.notion.token_env == "MY_NOTION_TOKEN"
+    assert cfg.delivery.notion.parent_page_id == "abc123"
+
+
+def test_email_and_notion_defaults(tmp_path):
+    p = tmp_path / "config.yaml"
+    p.write_text(
+        """
+delivery:
+  email:
+    smtp_host: smtp.example.com
+    from_addr: digest@example.com
+    to: [a@example.com]
+  notion:
+    parent_page_id: abc123
+"""
+    )
+    cfg = load_config(p)
+    assert cfg.delivery.email.smtp_port == 587
+    assert cfg.delivery.email.starttls is True
+    assert cfg.delivery.email.username_env is None
+    assert cfg.delivery.email.password_env is None
+    assert cfg.delivery.notion.token_env == "NOTION_TOKEN"
+
+
+def test_email_requires_at_least_one_recipient(tmp_path):
+    p = tmp_path / "config.yaml"
+    p.write_text(
+        """
+delivery:
+  email:
+    smtp_host: smtp.example.com
+    from_addr: digest@example.com
+    to: []
+"""
+    )
+    with pytest.raises(ConfigError, match="delivery.email.to"):
+        load_config(p)
+
+
+def test_unknown_email_key_raises_config_error(tmp_path):
+    p = tmp_path / "config.yaml"
+    p.write_text(
+        """
+delivery:
+  email:
+    smtp_host: smtp.example.com
+    from_addr: digest@example.com
+    to: [a@example.com]
+    smtp_portt: 587
+"""
+    )
+    with pytest.raises(ConfigError, match="delivery.email.smtp_portt"):
+        load_config(p)
+
+
+def test_unknown_notion_key_raises_config_error(tmp_path):
+    p = tmp_path / "config.yaml"
+    p.write_text(
+        """
+delivery:
+  notion:
+    parent_page_id: abc123
+    parent_page: nope
+"""
+    )
+    with pytest.raises(ConfigError, match="delivery.notion.parent_page"):
+        load_config(p)
+
+
+def test_email_credentials_from_env(monkeypatch):
+    cfg = Config.model_validate(
+        {
+            "delivery": {
+                "email": {
+                    "smtp_host": "smtp.example.com",
+                    "username_env": "SMTP_USER",
+                    "password_env": "SMTP_PASS",
+                    "from_addr": "digest@example.com",
+                    "to": ["a@example.com"],
+                }
+            }
+        }
+    )
+    monkeypatch.delenv("SMTP_USER", raising=False)
+    monkeypatch.delenv("SMTP_PASS", raising=False)
+    assert cfg.email_credentials() == (None, None)
+    monkeypatch.setenv("SMTP_USER", "user")
+    monkeypatch.setenv("SMTP_PASS", "secret")
+    assert cfg.email_credentials() == ("user", "secret")
+    assert Config().email_credentials() == (None, None)  # no email block at all
+
+
+def test_notion_token_from_env(monkeypatch):
+    cfg = Config.model_validate(
+        {"delivery": {"notion": {"token_env": "NTOK", "parent_page_id": "abc"}}}
+    )
+    monkeypatch.delenv("NTOK", raising=False)
+    assert cfg.notion_token() is None
+    monkeypatch.setenv("NTOK", "secret-token")
+    assert cfg.notion_token() == "secret-token"
+    assert Config().notion_token() is None  # no notion block at all

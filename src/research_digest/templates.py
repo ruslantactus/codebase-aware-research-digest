@@ -54,6 +54,26 @@ delivery:
   output_dir: digests
   # Optional: name of an env var holding a Slack incoming-webhook URL.
   slack_webhook_env: null
+  # Optional: email the digest via SMTP. Credentials come from the env vars
+  # named below — secrets never live in this file. Leave username_env and
+  # password_env out for unauthenticated relays (e.g. an internal smarthost).
+  # Port 465 uses implicit TLS; any other port upgrades via STARTTLS unless
+  # starttls is false.
+  # email:
+  #   smtp_host: smtp.example.com
+  #   smtp_port: 587
+  #   starttls: true
+  #   username_env: SMTP_USERNAME
+  #   password_env: SMTP_PASSWORD
+  #   from_addr: digest@example.com
+  #   to: [you@example.com]
+  # Optional: publish each digest as a Notion page under the parent page
+  # below. Export an internal-integration token in the env var named by
+  # token_env (default NOTION_TOKEN), and share the parent page with the
+  # integration — unshared pages are invisible to it and creation fails.
+  # notion:
+  #   token_env: NOTION_TOKEN
+  #   parent_page_id: 00000000-0000-0000-0000-000000000000
 
 state_dir: .digest_state
 """

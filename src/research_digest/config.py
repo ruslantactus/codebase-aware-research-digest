@@ -57,11 +57,32 @@ class ProfileConfig(BaseModel):
     max_age_hours: int = 24
 
 
+class EmailConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    smtp_host: str
+    smtp_port: int = 587
+    starttls: bool = True
+    username_env: Optional[str] = None
+    password_env: Optional[str] = None
+    from_addr: str
+    to: list[str] = Field(min_length=1)
+
+
+class NotionConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    token_env: str = "NOTION_TOKEN"
+    parent_page_id: str
+
+
 class DeliveryConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     output_dir: str = "digests"
     slack_webhook_env: Optional[str] = None
+    email: Optional[EmailConfig] = None
+    notion: Optional[NotionConfig] = None
 
 
 class Config(BaseModel):
@@ -84,6 +105,19 @@ class Config(BaseModel):
     def slack_webhook(self) -> Optional[str]:
         if self.delivery.slack_webhook_env:
             return os.environ.get(self.delivery.slack_webhook_env) or None
+        return None
+
+    def email_credentials(self) -> tuple[Optional[str], Optional[str]]:
+        email = self.delivery.email
+        if email is None:
+            return None, None
+        username = os.environ.get(email.username_env) if email.username_env else None
+        password = os.environ.get(email.password_env) if email.password_env else None
+        return username or None, password or None
+
+    def notion_token(self) -> Optional[str]:
+        if self.delivery.notion:
+            return os.environ.get(self.delivery.notion.token_env) or None
         return None
 
 
