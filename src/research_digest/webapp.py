@@ -1,14 +1,18 @@
 """Local web UI backend: a FastAPI app served on 127.0.0.1 by `research-digest ui`.
 
-All request state is derived from the config file at request time (cheap
-reads); the only module-level state is RUN_STATE, which serializes the one
-background job (pipeline run or profile rebuild) and buffers its log lines.
+All request state is derived from config files at request time (cheap reads).
+Every /api/* endpoint accepts ?project=<name>, resolved through the projects
+registry (<RESEARCH_DIGEST_HOME>/projects.json, default ~/.research-digest);
+without it, requests hit the config the UI was launched with. The only
+module-level state is RUN_STATE, which serializes the one background job
+(pipeline run or profile rebuild) across all projects and buffers its log.
 """
 from __future__ import annotations
 
 import json
 import logging
 import os
+import re
 import tempfile
 import threading
 from pathlib import Path
@@ -17,10 +21,11 @@ from typing import Literal, Optional
 import anthropic
 import markdown as markdown_lib
 import requests
+import yaml
 from fastapi import FastAPI
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import llm
 from .config import Config, ConfigError, load_config
@@ -28,6 +33,7 @@ from .memory import Memory
 from .pipeline import run_pipeline
 from .profiler import get_profile, is_fresh, load_cached_profile
 from .repo_reader import read_repos
+from .templates import CONFIG_TEMPLATE
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -43,6 +49,50 @@ _EXPECTED_ERRORS = (
 )
 
 
+class UnknownProjectError(Exception):
+    """?project= names a project absent from the registry."""
+
+
+def digest_home() -> Path:
+    """Cross-project home: the projects registry plus UI-created project dirs.
+
+    RESEARCH_DIGEST_HOME overrides the ~/.research-digest default (tests point
+    it at a tmp dir).
+    """
+    override = os.environ.get("RESEARCH_DIGEST_HOME")
+    return Path(override).expanduser() if override else Path.home() / ".research-digest"
+
+
+def _registry_path() -> Path:
+    return digest_home() / "projects.json"
+
+
+def _read_registry() -> list[dict]:
+    """[{"name": …, "config_path": …}, …]; a missing/corrupt file reads as empty."""
+    path = _registry_path()
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    projects = data.get("projects") if isinstance(data, dict) else None
+    if not isinstance(projects, list):
+        return []
+    return [p for p in projects if isinstance(p, dict)]
+
+
+def _write_registry(projects: list[dict]) -> None:
+    path = _registry_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"projects": projects}, indent=2), encoding="utf-8")
+
+
+def _slugify(name: str) -> str:
+    """'Robo Arm 2!' -> 'robo-arm-2' (runs of non-alphanumerics collapse to '-')."""
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+
+
 class RunState:
     """At most one background job at a time, with a captured log buffer."""
 
@@ -51,18 +101,20 @@ class RunState:
         self.thread: Optional[threading.Thread] = None
         self.lines: list[str] = []
         self.result: Optional[str] = None
+        self.project: Optional[str] = None  # which project the buffered log is for
 
     @property
     def running(self) -> bool:
         return self.thread is not None and self.thread.is_alive()
 
-    def start(self, name: str, job) -> bool:
+    def start(self, name: str, job, project: Optional[str] = None) -> bool:
         """Run `job` on a daemon thread; False when a job is already running."""
         with self._lock:
             if self.running:
                 return False
             self.lines = []
             self.result = None
+            self.project = project
             self.thread = threading.Thread(target=job, name=name, daemon=True)
             self.thread.start()
             return True
@@ -123,6 +175,13 @@ class ConfigBody(BaseModel):
     yaml: str
 
 
+class ProjectCreateRequest(BaseModel):
+    name: str
+    description: str = ""
+    repos: list[str] = Field(default_factory=list)  # empty = seed-only mode, valid
+    categories: list[str] = Field(default_factory=list)
+
+
 # --- digest file listing --------------------------------------------------------
 
 
@@ -163,6 +222,70 @@ def _digest_entries(config: Config) -> list[dict]:
     return entries
 
 
+def _timeline_days(config: Config) -> list[dict]:
+    """One entry per run date, newest first, merged across same-day reruns."""
+    out = Path(config.delivery.output_dir)
+    if not out.exists():
+        return []
+
+    # Structured digests, grouped by run_date. Within a date, files are kept
+    # in stem order ('<date>' < '<date>-2' < …) so later reruns override.
+    parsed: dict[str, dict] = {}  # stem -> digest json
+    json_stems: dict[str, list[str]] = {}  # date -> stems, ascending
+    for path in sorted(out.glob("*.json"), key=lambda p: _stem_sort_key(p.stem)):
+        data = _read_digest_json(path)
+        if data is None:
+            continue
+        date = data.get("run_date") or path.stem[:10]
+        parsed[path.stem] = data
+        json_stems.setdefault(date, []).append(path.stem)
+
+    days: list[dict] = []
+    for date, stems in json_stems.items():
+        merged: dict[str, dict] = {}  # arxiv_id -> item; later files win
+        for stem in stems:
+            items = parsed[stem].get("items")
+            for i, item in enumerate(items if isinstance(items, list) else []):
+                if not isinstance(item, dict):
+                    continue
+                item = dict(item, digest_name=stem)
+                paper = item.get("paper")
+                key = (paper or {}).get("arxiv_id") or f"{stem}:{i}"
+                merged[key] = item
+        days.append(
+            {
+                "date": date,
+                "scanned": parsed[stems[-1]].get("papers_scanned"),
+                "kept": len(merged),
+                "items": list(merged.values()),
+                "legacy_html": None,
+            }
+        )
+
+    # Legacy digests: .md files with no .json sibling, grouped by stem date;
+    # the latest-suffix one per date is rendered. A date that already has
+    # structured entries ignores its stray legacy .mds — the json wins.
+    legacy: dict[str, Path] = {}  # date -> latest-suffix md (ascending scan)
+    for md in sorted(out.glob("*.md"), key=lambda p: _stem_sort_key(p.stem)):
+        if not md.with_suffix(".json").exists():
+            legacy[md.stem[:10]] = md
+    for date, md in legacy.items():
+        if date in json_stems:
+            continue
+        days.append(
+            {
+                "date": date,
+                "scanned": None,
+                "kept": None,
+                "items": [],
+                "legacy_html": markdown_lib.markdown(md.read_text(encoding="utf-8")),
+            }
+        )
+
+    days.sort(key=lambda d: d["date"], reverse=True)
+    return days
+
+
 # --- app factory ----------------------------------------------------------------
 
 
@@ -170,14 +293,36 @@ def create_app(config_path: Path) -> FastAPI:
     config_path = Path(config_path)
     app = FastAPI(title="research-digest", docs_url=None, redoc_url=None)
 
-    def _config() -> Config:
-        return load_config(config_path)
+    # Make sure the launch project is registered. When its name is already
+    # registered pointing at a different path, the registry is left alone and
+    # the launch entry is authoritative for that name at runtime.
+    launch_name = load_config(config_path).project.name
+    registry = _read_registry()
+    if not any(entry.get("name") == launch_name for entry in registry):
+        registry.append({"name": launch_name, "config_path": str(config_path)})
+        _write_registry(registry)
+
+    @app.exception_handler(UnknownProjectError)
+    def _unknown_project_handler(request, exc):
+        return JSONResponse(status_code=404, content={"error": "unknown project"})
+
+    def _resolve_config_path(project: Optional[str]) -> Path:
+        """?project= -> config path via the registry; None -> the launch config."""
+        if project is None or project == launch_name:
+            return config_path
+        for entry in _read_registry():
+            if entry.get("name") == project:
+                return Path(entry.get("config_path", ""))
+        raise UnknownProjectError(project)
+
+    def _config(project: Optional[str] = None) -> Config:
+        return load_config(_resolve_config_path(project))
 
     # -- read-side API ----------------------------------------------------
 
     @app.get("/api/status")
-    def api_status():
-        config = _config()
+    def api_status(project: Optional[str] = None):
+        config = _config(project)
         profile = load_cached_profile(config.state_dir)
         entries = _digest_entries(config)
         return {
@@ -194,15 +339,19 @@ def create_app(config_path: Path) -> FastAPI:
         }
 
     @app.get("/api/digests")
-    def api_digests():
-        return _digest_entries(_config())
+    def api_digests(project: Optional[str] = None):
+        return _digest_entries(_config(project))
+
+    @app.get("/api/timeline")
+    def api_timeline(project: Optional[str] = None):
+        return {"days": _timeline_days(_config(project))}
 
     @app.get("/api/digest/{name}")
-    def api_digest(name: str):
+    def api_digest(name: str, project: Optional[str] = None):
         # Digest names are file stems inside output_dir — never path fragments.
         if "/" in name or "\\" in name or ".." in name:
             return JSONResponse(status_code=404, content={"error": "unknown digest"})
-        md_path = Path(_config().delivery.output_dir) / f"{name}.md"
+        md_path = Path(_config(project).delivery.output_dir) / f"{name}.md"
         if not md_path.exists():
             return JSONResponse(status_code=404, content={"error": "unknown digest"})
         return {
@@ -212,8 +361,8 @@ def create_app(config_path: Path) -> FastAPI:
         }
 
     @app.get("/api/profile")
-    def api_profile():
-        config = _config()
+    def api_profile(project: Optional[str] = None):
+        config = _config(project)
         profile = load_cached_profile(config.state_dir)
         return {
             "profile": profile.model_dump(mode="json") if profile else None,
@@ -224,32 +373,89 @@ def create_app(config_path: Path) -> FastAPI:
         }
 
     @app.get("/api/memory")
-    def api_memory():
-        memory = Memory.load(_config().state_dir)
+    def api_memory(project: Optional[str] = None):
+        memory = Memory.load(_config(project).state_dir)
         return {
             "seen_count": memory.seen_count,
             "feedback": memory.recent_feedback().splitlines(),
             "adopted": memory.adopted_papers(),
         }
 
+    # -- projects registry --------------------------------------------------
+
+    @app.get("/api/projects")
+    def api_projects():
+        projects = []
+        for entry in _read_registry():
+            name = entry.get("name")
+            path = str(config_path) if name == launch_name else entry.get("config_path")
+            projects.append({"name": name, "config_path": path})
+        return {"active_default": launch_name, "projects": projects}
+
+    @app.post("/api/projects")
+    def api_projects_create(body: ProjectCreateRequest):
+        def bad(message: str):
+            return JSONResponse(status_code=400, content={"error": message})
+
+        name = body.name.strip()
+        if not name:
+            return bad("project name is empty")
+        if "/" in name or "\\" in name:
+            return bad("project name may not contain path separators")
+        slug = _slugify(name)
+        if not slug:
+            return bad("project name needs at least one letter or digit")
+        registry = _read_registry()
+        if name == launch_name or any(e.get("name") == name for e in registry):
+            return bad(f"project '{name}' is already registered")
+        project_dir = digest_home() / "projects" / slug
+        config_file = project_dir / "config.yaml"
+        if config_file.exists():  # distinct name, colliding slug
+            return bad(f"a project already lives at {project_dir}")
+
+        # Start from the commented starter template so the created file stays
+        # self-documenting; mutate the parsed yaml rather than the text.
+        data = yaml.safe_load(CONFIG_TEMPLATE)
+        data["project"]["name"] = name
+        data["project"]["description"] = body.description
+        data["repos"] = list(body.repos)
+        data["arxiv"]["categories"] = list(body.categories)
+        data["state_dir"] = str(project_dir / ".digest_state")
+        data["delivery"]["output_dir"] = str(project_dir / "digests")
+        project_dir.mkdir(parents=True, exist_ok=True)
+        config_file.write_text(
+            yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8"
+        )
+        registry.append({"name": name, "config_path": str(config_file)})
+        _write_registry(registry)
+        return {"ok": True, "name": name}
+
     # -- background jobs ---------------------------------------------------
 
     @app.post("/api/run")
-    def api_run(body: Optional[RunRequest] = None):
+    def api_run(body: Optional[RunRequest] = None, project: Optional[str] = None):
         refresh_profile = body.refresh_profile if body else False
+        run_config_path = _resolve_config_path(project)
+        project_name = load_config(run_config_path).project.name
 
         def job() -> str:
-            path = run_pipeline(_config(), refresh_profile=refresh_profile)
+            config = load_config(run_config_path)
+            path = run_pipeline(config, refresh_profile=refresh_profile)
             return f"ok: {path}" if path else "ok: no digest written"
 
-        if not RUN_STATE.start("digest-run", lambda: _run_captured(RUN_STATE, job)):
+        if not RUN_STATE.start(
+            "digest-run", lambda: _run_captured(RUN_STATE, job), project=project_name
+        ):
             return JSONResponse(status_code=409, content={"error": "run in progress"})
         return JSONResponse(status_code=202, content={"started": True})
 
     @app.post("/api/profile/refresh")
-    def api_profile_refresh():
+    def api_profile_refresh(project: Optional[str] = None):
+        run_config_path = _resolve_config_path(project)
+        project_name = load_config(run_config_path).project.name
+
         def job() -> str:
-            config = _config()
+            config = load_config(run_config_path)
             backend = llm.get_backend(config)
             get_profile(
                 backend,
@@ -259,46 +465,51 @@ def create_app(config_path: Path) -> FastAPI:
             )
             return "ok: profile rebuilt"
 
-        if not RUN_STATE.start("profile-refresh", lambda: _run_captured(RUN_STATE, job)):
+        if not RUN_STATE.start(
+            "profile-refresh", lambda: _run_captured(RUN_STATE, job), project=project_name
+        ):
             return JSONResponse(status_code=409, content={"error": "run in progress"})
         return JSONResponse(status_code=202, content={"started": True})
 
     @app.get("/api/run/log")
-    def api_run_log():
+    def api_run_log(project: Optional[str] = None):
+        _resolve_config_path(project)  # only to 404 on unknown names
         return {
             "running": RUN_STATE.running,
             "lines": list(RUN_STATE.lines),
             "result": RUN_STATE.result,
+            "project": RUN_STATE.project,
         }
 
     # -- feedback and config ------------------------------------------------
 
     @app.post("/api/rate")
-    def api_rate(body: RateRequest):
-        memory = Memory.load(_config().state_dir)
+    def api_rate(body: RateRequest, project: Optional[str] = None):
+        memory = Memory.load(_config(project).state_dir)
         memory.add_rating(body.arxiv_id, body.verdict, note=body.note or "")
         memory.save()
         return {"ok": True}
 
     @app.get("/api/config")
-    def api_config():
-        return {"yaml": config_path.read_text(encoding="utf-8")}
+    def api_config(project: Optional[str] = None):
+        return {"yaml": _resolve_config_path(project).read_text(encoding="utf-8")}
 
     @app.put("/api/config")
-    def api_config_put(body: ConfigBody):
+    def api_config_put(body: ConfigBody, project: Optional[str] = None):
+        target = _resolve_config_path(project)
         # Validate through the exact yaml+Config path load_config uses, via a
         # temp file in the same directory; on success the temp file itself is
         # os.replace()d over the config — an atomic save, never a half-write.
-        tmp_dir = tempfile.mkdtemp(dir=config_path.parent, prefix=".config-check-")
-        tmp = Path(tmp_dir) / config_path.name
+        tmp_dir = tempfile.mkdtemp(dir=target.parent, prefix=".config-check-")
+        tmp = Path(tmp_dir) / target.name
         try:
             tmp.write_text(body.yaml, encoding="utf-8")
             try:
                 load_config(tmp)
             except ConfigError as exc:
-                message = " ".join(str(exc).split()).replace(str(tmp), config_path.name)
+                message = " ".join(str(exc).split()).replace(str(tmp), target.name)
                 return JSONResponse(status_code=400, content={"error": message})
-            os.replace(tmp, config_path)
+            os.replace(tmp, target)
         finally:
             try:
                 tmp.unlink(missing_ok=True)

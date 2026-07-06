@@ -1,3 +1,4 @@
+import json
 import logging
 import threading
 import time
@@ -17,7 +18,14 @@ from research_digest.profiler import save_profile
 
 
 @pytest.fixture
-def config_path(tmp_path, monkeypatch):
+def rd_home(tmp_path, monkeypatch):
+    home = tmp_path / "rd-home"
+    monkeypatch.setenv("RESEARCH_DIGEST_HOME", str(home))
+    return home
+
+
+@pytest.fixture
+def config_path(tmp_path, rd_home, monkeypatch):
     monkeypatch.chdir(tmp_path)
     path = tmp_path / "config.yaml"
     path.write_text(
@@ -38,26 +46,32 @@ def client(config_path):
     return TestClient(webapp.create_app(config_path))
 
 
-def _digest(items=(), run_date=date(2026, 7, 5)):
+def _digest(items=(), run_date=date(2026, 7, 5), scanned=42):
     return Digest(
         run_date=run_date,
         project_name="webproj",
         profile_summary="ACT imitation learning on a 6-DoF arm.",
         categories=["cs.RO"],
-        papers_scanned=42,
+        papers_scanned=scanned,
         papers_triaged=3,
         items=list(items),
     )
 
 
-def _item(make_paper):
+def _item(make_paper, arxiv_id="2507.00001", title="Consistency Policies"):
     return DigestItem(
-        paper=make_paper(title="Consistency Policies"),
+        paper=make_paper(arxiv_id=arxiv_id, title=title),
         assessment=PaperAssessment(
             include=True, relevance=9, actionability=8, impact_vs_effort=7,
             what_it_is="w", why_it_matters="y", how_to_try="h",
         ),
     )
+
+
+def _create_project(client, name, **overrides):
+    body = {"name": name, "description": "d", "repos": [], "categories": ["cs.LG"]}
+    body.update(overrides)
+    return client.post("/api/projects", json=body)
 
 
 def _profile(generated_at):
@@ -275,6 +289,7 @@ def test_run_endpoint_lifecycle(client, monkeypatch):
     assert log["running"] is True
     assert "Stage 1 — fetching…" in log["lines"]
     assert log["result"] is None
+    assert log["project"] == "webproj"
     assert client.get("/api/status").json()["running"] is True
 
     # the single RunState slot is shared: both job endpoints 409 while busy
@@ -350,3 +365,232 @@ def test_root_serves_placeholder_when_frontend_missing(client, monkeypatch, tmp_
     resp = client.get("/")
     assert resp.status_code == 200
     assert "not built yet" in resp.text
+
+
+# --- projects registry ----------------------------------------------------------
+
+
+def test_registry_auto_created_with_launch_project(client, config_path, rd_home):
+    registry = json.loads((rd_home / "projects.json").read_text(encoding="utf-8"))
+    assert registry == {
+        "projects": [{"name": "webproj", "config_path": str(config_path)}]
+    }
+    body = client.get("/api/projects").json()
+    assert body == {
+        "active_default": "webproj",
+        "projects": [{"name": "webproj", "config_path": str(config_path)}],
+    }
+
+
+def test_registry_existing_name_left_as_is_launch_config_wins(config_path, rd_home):
+    rd_home.mkdir(parents=True)
+    stale = {"projects": [{"name": "webproj", "config_path": "/somewhere/else.yaml"}]}
+    (rd_home / "projects.json").write_text(json.dumps(stale), encoding="utf-8")
+    client = TestClient(webapp.create_app(config_path))
+    # file untouched; the launch entry is authoritative for the name at runtime
+    assert json.loads((rd_home / "projects.json").read_text(encoding="utf-8")) == stale
+    body = client.get("/api/projects").json()
+    assert body["projects"] == [{"name": "webproj", "config_path": str(config_path)}]
+    assert client.get("/api/status?project=webproj").json()["project"] == "webproj"
+
+
+def test_create_project_writes_config_and_registers(client, rd_home):
+    resp = _create_project(
+        client,
+        "Robo Arm 2",
+        description="Grasping experiments.",
+        repos=["https://github.com/x/y"],
+        categories=["cs.RO", "cs.LG"],
+    )
+    assert resp.status_code == 200
+    assert resp.json() == {"ok": True, "name": "Robo Arm 2"}
+
+    project_dir = rd_home / "projects" / "robo-arm-2"
+    cfg = load_config(project_dir / "config.yaml")  # must parse cleanly
+    assert cfg.project.name == "Robo Arm 2"
+    assert cfg.project.description == "Grasping experiments."
+    assert cfg.repos == ["https://github.com/x/y"]
+    assert cfg.arxiv.categories == ["cs.RO", "cs.LG"]
+    assert Path(cfg.state_dir) == project_dir / ".digest_state"
+    assert Path(cfg.delivery.output_dir) == project_dir / "digests"
+    assert Path(cfg.state_dir).is_absolute()
+    assert Path(cfg.delivery.output_dir).is_absolute()
+
+    body = client.get("/api/projects").json()
+    assert {"name": "Robo Arm 2", "config_path": str(project_dir / "config.yaml")} in (
+        body["projects"]
+    )
+    # and the new project resolves through ?project=
+    assert client.get("/api/status?project=Robo Arm 2").json()["project"] == "Robo Arm 2"
+
+
+def test_create_project_slug_sanitization(client, rd_home):
+    assert _create_project(client, "My  Cool___Project!").status_code == 200
+    assert (rd_home / "projects" / "my-cool-project" / "config.yaml").exists()
+
+
+@pytest.mark.parametrize("name", ["", "   ", "a/b", "a\\b", "!!!"])
+def test_create_project_rejects_bad_names(client, name):
+    resp = _create_project(client, name)
+    assert resp.status_code == 400
+    assert "error" in resp.json()
+
+
+def test_create_project_duplicate_name_400(client):
+    assert _create_project(client, "twin").status_code == 200
+    resp = _create_project(client, "twin")
+    assert resp.status_code == 400
+    assert "already registered" in resp.json()["error"]
+    # the launch project's name is taken too
+    assert _create_project(client, "webproj").status_code == 400
+
+
+# --- ?project= resolution ---------------------------------------------------------
+
+
+def test_project_param_resolves_per_project_data(client, config_path, make_paper):
+    assert _create_project(client, "other").status_code == 200
+    launch_cfg = load_config(config_path)
+    d1 = _digest([_item(make_paper)])
+    deliver(render_digest(d1), d1, launch_cfg)
+
+    other_cfg = load_config(
+        Path(client.get("/api/projects").json()["projects"][1]["config_path"])
+    )
+    d2 = _digest([], run_date=date(2026, 7, 1), scanned=7)
+    deliver(render_digest(d2), d2, other_cfg)
+
+    assert client.get("/api/status").json()["project"] == "webproj"
+    assert client.get("/api/status?project=other").json()["project"] == "other"
+    assert client.get("/api/status?project=other").json()["last_digest_date"] == "2026-07-01"
+
+    assert [e["name"] for e in client.get("/api/digests").json()] == ["2026-07-05"]
+    assert [e["name"] for e in client.get("/api/digests?project=other").json()] == (
+        ["2026-07-01"]
+    )
+    assert [e["name"] for e in client.get("/api/digests?project=webproj").json()] == (
+        ["2026-07-05"]
+    )
+
+
+def test_project_param_unknown_404(client):
+    for path in ["/api/status", "/api/digests", "/api/timeline", "/api/run/log"]:
+        resp = client.get(f"{path}?project=nope")
+        assert resp.status_code == 404
+        assert resp.json() == {"error": "unknown project"}
+    assert client.post("/api/run?project=nope", json={}).status_code == 404
+
+
+# --- timeline ---------------------------------------------------------------------
+
+
+def test_timeline_empty_output_dir(client):
+    assert client.get("/api/timeline").json() == {"days": []}
+
+
+def test_timeline_multi_day_sorted_desc(client, config_path, make_paper):
+    cfg = load_config(config_path)
+    for day in (3, 5, 4):
+        d = _digest([_item(make_paper)], run_date=date(2026, 7, day))
+        deliver(render_digest(d), d, cfg)
+    days = client.get("/api/timeline").json()["days"]
+    assert [day["date"] for day in days] == ["2026-07-05", "2026-07-04", "2026-07-03"]
+    assert all(day["kept"] == 1 and day["scanned"] == 42 for day in days)
+    assert days[0]["items"][0]["digest_name"] == "2026-07-05"
+    assert days[0]["legacy_html"] is None
+
+
+def test_timeline_same_day_merge_dedupes_later_file_wins(client, config_path, make_paper):
+    cfg = load_config(config_path)
+    first = _digest(
+        [_item(make_paper, "2507.00001", "Old Title"), _item(make_paper, "2507.00002", "Kept")],
+        scanned=42,
+    )
+    deliver(render_digest(first), first, cfg)  # 2026-07-05
+    second = _digest(
+        [_item(make_paper, "2507.00001", "New Title"), _item(make_paper, "2507.00003", "Added")],
+        scanned=99,
+    )
+    deliver(render_digest(second), second, cfg)  # 2026-07-05-2
+
+    days = client.get("/api/timeline").json()["days"]
+    assert len(days) == 1
+    day = days[0]
+    assert day["date"] == "2026-07-05"
+    assert day["scanned"] == 99  # the latest file's value
+    assert day["kept"] == 3
+    by_id = {item["paper"]["arxiv_id"]: item for item in day["items"]}
+    assert set(by_id) == {"2507.00001", "2507.00002", "2507.00003"}
+    assert by_id["2507.00001"]["paper"]["title"] == "New Title"
+    assert by_id["2507.00001"]["digest_name"] == "2026-07-05-2"
+    assert by_id["2507.00002"]["digest_name"] == "2026-07-05"
+    assert by_id["2507.00003"]["digest_name"] == "2026-07-05-2"
+
+
+def test_timeline_legacy_md_only_day_renders_latest_md(client, config_path):
+    out = Path(load_config(config_path).delivery.output_dir)
+    out.mkdir(parents=True)
+    (out / "2026-07-01.md").write_text("# first pass\n", encoding="utf-8")
+    (out / "2026-07-01-2.md").write_text("# second pass\n", encoding="utf-8")
+    days = client.get("/api/timeline").json()["days"]
+    assert len(days) == 1
+    day = days[0]
+    assert day["date"] == "2026-07-01"
+    assert day["scanned"] is None
+    assert day["kept"] is None
+    assert day["items"] == []
+    assert "<h1>second pass</h1>" in day["legacy_html"]
+
+
+def test_timeline_mixed_day_json_wins_over_stray_legacy(client, config_path, make_paper):
+    cfg = load_config(config_path)
+    d = _digest([_item(make_paper)])
+    deliver(render_digest(d), d, cfg)  # 2026-07-05.md + .json
+    out = Path(cfg.delivery.output_dir)
+    (out / "2026-07-05-9.md").write_text("# stray legacy\n", encoding="utf-8")
+    days = client.get("/api/timeline").json()["days"]
+    assert len(days) == 1
+    assert days[0]["kept"] == 1
+    assert days[0]["legacy_html"] is None
+
+
+# --- run endpoints against a resolved project --------------------------------------
+
+
+def test_run_endpoint_uses_resolved_project_config(client, monkeypatch):
+    assert _create_project(client, "other").status_code == 200
+    assert client.get("/api/run/log").json()["project"] is None  # nothing ran yet
+
+    seen = {}
+
+    def fake_run_pipeline(config, *, refresh_profile=False):
+        seen["project"] = config.project.name
+        seen["output_dir"] = config.delivery.output_dir
+        return None
+
+    monkeypatch.setattr(webapp, "run_pipeline", fake_run_pipeline)
+    resp = client.post("/api/run?project=other", json={})
+    assert resp.status_code == 202
+    assert _wait_for(lambda: client.get("/api/run/log").json()["result"] is not None)
+    log = client.get("/api/run/log").json()
+    assert log["result"] == "ok: no digest written"
+    assert log["project"] == "other"
+    assert seen["project"] == "other"
+    assert "rd-home" in seen["output_dir"]  # the created project's own output dir
+
+
+def test_profile_refresh_uses_resolved_project_config(client, monkeypatch):
+    assert _create_project(client, "other").status_code == 200
+    seen = {}
+    monkeypatch.setattr(webapp.llm, "get_backend", lambda config: "backend-sentinel")
+
+    def fake_get_profile(backend, config, loader, *, force_refresh=False):
+        seen["project"] = config.project.name
+        return _profile(datetime.now(timezone.utc))
+
+    monkeypatch.setattr(webapp, "get_profile", fake_get_profile)
+    assert client.post("/api/profile/refresh?project=other").status_code == 202
+    assert _wait_for(lambda: client.get("/api/run/log").json()["result"] is not None)
+    assert client.get("/api/run/log").json()["project"] == "other"
+    assert seen["project"] == "other"
+    assert client.post("/api/profile/refresh?project=nope").status_code == 404
