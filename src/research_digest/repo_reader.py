@@ -8,7 +8,7 @@ import re
 import subprocess
 from pathlib import Path
 from typing import Optional
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import requests
 
@@ -67,7 +67,11 @@ def parse_github_url(url: str) -> tuple[str, str, Optional[str], str]:
     m = re.search(r"github\.com[/:]([^/]+)/([^/#?]+)(/[^#?]*)?", url)
     if not m:
         raise ValueError(f"Not a GitHub repo URL: {url}")
-    owner, repo = m.group(1), m.group(2)
+    # Browsers percent-encode tree URLs ("My%20Folder", non-ASCII), but the
+    # tree API returns decoded paths, so decode here or the scope filter
+    # silently matches nothing. Owner/repo can't legally contain "%", so
+    # unquoting them too is safe and keeps the segments consistent.
+    owner, repo = unquote(m.group(1)), unquote(m.group(2))
     repo = re.sub(r"\.git$", "", repo)
     branch: Optional[str] = None
     prefix = ""
@@ -75,8 +79,8 @@ def parse_github_url(url: str) -> tuple[str, str, Optional[str], str]:
     if rest[0] == "blob":
         raise ValueError(f"Not a GitHub repo URL (blob URLs name a single file): {url}")
     if rest[0] == "tree" and len(rest) > 1 and rest[1]:
-        branch = rest[1]
-        prefix = "/".join(rest[2:])
+        branch = unquote(rest[1])
+        prefix = unquote("/".join(rest[2:]))
     return owner, repo, branch, prefix
 
 
@@ -192,6 +196,12 @@ def _read_github(url: str, token: Optional[str], session=None) -> RepoSignals:
     tree_data = _gh_get(
         session, f"{base}/git/trees/{branch or default_branch}", {"recursive": "1"}
     ) or {}
+    if tree_data.get("truncated"):
+        log.warning(
+            "GitHub returned a truncated tree for %s/%s — file-level signals "
+            "may be incomplete",
+            owner, repo,
+        )
     blobs = [
         t for t in tree_data.get("tree", [])
         if t.get("type") == "blob" and not _excluded(t.get("path", ""))
@@ -205,6 +215,12 @@ def _read_github(url: str, token: Optional[str], session=None) -> RepoSignals:
             for b in blobs
             if b["path"].startswith(prefix + "/")
         ]
+        if not blobs:
+            log.warning(
+                "Scope '%s' matched no files in %s/%s on branch %s — "
+                "check the branch and directory path",
+                prefix, owner, repo, branch or default_branch,
+            )
     tree = [b["path"] for b in blobs][:MAX_TREE]
 
     def _fetch(rel_path: str) -> Optional[str]:

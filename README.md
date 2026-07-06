@@ -155,8 +155,10 @@ the `api` backend a typical day is a handful of Opus calls.
 
 `research-digest schedule` prints a ready-to-paste crontab line and a macOS
 LaunchAgent plist. Point it at the morning hour you want the digest waiting
-in `digests/`. Scheduled runs execute as your user, so the `claude-code`
-backend finds the same login your terminal uses.
+in `digests/`. Scheduled jobs run as your user, so the `claude-code` backend
+finds the same login your terminal uses — but cron and launchd start with a
+minimal `PATH` that usually lacks the `claude` binary, so `schedule` embeds
+its directory into the printed lines automatically when it can find it.
 
 ## Development
 

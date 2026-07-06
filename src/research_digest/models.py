@@ -22,6 +22,7 @@ class Paper(BaseModel):
     pdf_url: str = ""
     comment: Optional[str] = None  # often mentions released code
     code_url: Optional[str] = None  # from secondary sources (e.g. HF daily papers)
+    project_url: Optional[str] = None  # project/demo page, distinct from code
 
 
 class RepoSignals(BaseModel):
@@ -107,6 +108,7 @@ class PaperAssessment(BaseModel):
 class DigestItem(BaseModel):
     paper: Paper
     assessment: PaperAssessment
+    project_url: Optional[str] = None
 
 
 class Digest(BaseModel):
@@ -114,6 +116,7 @@ class Digest(BaseModel):
     project_name: str
     profile_summary: str
     categories: list[str] = Field(default_factory=list)
+    source_label: str = ""  # honest "where papers came from"; empty -> categories
     papers_scanned: int = 0
     papers_triaged: int = 0
     items: list[DigestItem] = Field(default_factory=list)

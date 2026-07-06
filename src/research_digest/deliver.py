@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import re
 import smtplib
+import ssl
 import time
 from datetime import date
 from email.message import EmailMessage
@@ -64,14 +65,19 @@ def send_email(
     msg["To"] = ", ".join(cfg.to)
     msg.set_content(markdown, charset="utf-8")
     username, password = creds
+    # Explicit context: without one, some Python configurations skip
+    # certificate/hostname verification, exposing the SMTP password to MITM.
+    ctx = ssl.create_default_context()
     try:
         if cfg.smtp_port == 465:
-            server = smtplib.SMTP_SSL(cfg.smtp_host, cfg.smtp_port, timeout=SMTP_TIMEOUT)
+            server = smtplib.SMTP_SSL(
+                cfg.smtp_host, cfg.smtp_port, timeout=SMTP_TIMEOUT, context=ctx
+            )
         else:
             server = smtplib.SMTP(cfg.smtp_host, cfg.smtp_port, timeout=SMTP_TIMEOUT)
         try:
             if cfg.smtp_port != 465 and cfg.starttls:
-                server.starttls()
+                server.starttls(context=ctx)
             if username and password:
                 server.login(username, password)
             server.send_message(msg)

@@ -92,6 +92,14 @@ class KeyedClient:
     credentials = None
 
 
+class ProfileCredsClient:
+    # e.g. an `ant auth login` profile: no env vars, but the SDK client
+    # resolves credentials on its own
+    api_key = None
+    auth_token = None
+    credentials = object()
+
+
 # --- ClaudeCodeBackend (subscription path) ----------------------------------
 
 class Reply(BaseModel):
@@ -283,9 +291,24 @@ def test_get_backend_auto_prefers_api_when_key_set(monkeypatch):
     assert isinstance(get_backend(_cfg("auto")), AnthropicBackend)
 
 
-def test_get_backend_auto_falls_back_to_claude_code(monkeypatch):
+def test_get_backend_auto_uses_ant_profile_credentials(monkeypatch):
+    # No env vars and no claude binary: an `ant auth login` profile alone
+    # must still route auto to the api backend.
+    import anthropic
+
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    monkeypatch.setattr(anthropic, "Anthropic", lambda: ProfileCredsClient())
+    monkeypatch.setattr(llm.shutil, "which", lambda name: None)
+    assert isinstance(get_backend(_cfg("auto")), AnthropicBackend)
+
+
+def test_get_backend_auto_falls_back_to_claude_code(monkeypatch):
+    import anthropic
+
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    monkeypatch.setattr(anthropic, "Anthropic", lambda: BareClient())
     monkeypatch.setattr(llm.shutil, "which", lambda name: "/fake/claude")
     backend = get_backend(_cfg("auto"))
     assert isinstance(backend, ClaudeCodeBackend)
@@ -293,8 +316,11 @@ def test_get_backend_auto_falls_back_to_claude_code(monkeypatch):
 
 
 def test_get_backend_auto_with_nothing_names_both_remedies(monkeypatch):
+    import anthropic
+
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    monkeypatch.setattr(anthropic, "Anthropic", lambda: BareClient())
     monkeypatch.setattr(llm.shutil, "which", lambda name: None)
     with pytest.raises(CredentialsError) as excinfo:
         get_backend(_cfg("auto"))

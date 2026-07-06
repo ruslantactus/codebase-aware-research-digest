@@ -101,14 +101,20 @@ def save_profile(profile: ProjectProfile, state_dir: Union[str, Path]) -> None:
     path.write_text(profile.model_dump_json(indent=2))
 
 
-def is_fresh(profile: ProjectProfile, max_age_hours: float, repos: list[str]) -> bool:
+def is_fresh(
+    profile: ProjectProfile,
+    max_age_hours: float,
+    repos: list[str],
+    now: Optional[datetime] = None,
+) -> bool:
     """True when the profile was generated within the last max_age_hours AND
     was built from the same configured repo list (order-insensitive). Old
-    caches without a repo list count as stale once repos are configured."""
+    caches without a repo list count as stale once repos are configured.
+    `now` overrides the clock for callers with an injected run time."""
     if sorted(profile.repos) != sorted(repos):
         return False
     age_hours = (
-        datetime.now(timezone.utc) - profile.generated_at
+        (now or datetime.now(timezone.utc)) - profile.generated_at
     ).total_seconds() / 3600
     return age_hours < max_age_hours
 
@@ -142,7 +148,11 @@ def get_profile(
         )
         return cached
     signals = signals_loader()
-    if not signals and cached:
+    if not signals and cached and config.repos:
+        # Repos are configured but signal loading failed: a stale profile
+        # beats none. With NO repos configured, fall through instead — the
+        # cache may still reflect a since-removed repo, and build_profile
+        # handles the seed-description-only mode.
         log.warning("No repo signals available; keeping stale cached profile")
         return cached
     profile = build_profile(backend, config, signals)

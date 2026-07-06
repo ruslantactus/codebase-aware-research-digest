@@ -132,10 +132,16 @@ class Memory:
         return "\n".join(lines)
 
     def adopted_papers(self) -> list[str]:
-        """Every paper ever rated 'adopted' — durable state, never windowed
-        like recent_feedback, because adoption stays true until revisited."""
-        lines = []
+        """Papers whose LATEST rating is 'adopted' — durable state, never
+        windowed like recent_feedback, but revisitable: ratings are folded in
+        chronological order keeping one verdict per paper, so re-rating an
+        adopted paper 'adopted' with a new note updates its line (no
+        duplicates), and a later 'up'/'down' rating retracts the adoption."""
+        latest: dict[str, dict] = {}
         for r in self.data["ratings"]:
+            latest[strip_version(str(r.get("arxiv_id", "")))] = r
+        lines = []
+        for r in latest.values():
             if r.get("rating") != "adopted":
                 continue
             title = r.get("title") or r.get("arxiv_id", "")

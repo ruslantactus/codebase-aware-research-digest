@@ -1,4 +1,5 @@
 import logging
+import ssl
 from datetime import date
 
 import pytest
@@ -41,15 +42,18 @@ def _email_cfg(**overrides):
 
 
 class FakeSMTP:
-    def __init__(self, host, port, timeout=None):
+    def __init__(self, host, port, timeout=None, context=None):
         self.host, self.port, self.timeout = host, port, timeout
+        self.context = context
         self.starttls_called = False
+        self.starttls_context = None
         self.login_args = None
         self.sent = []
         self.quit_called = False
 
-    def starttls(self):
+    def starttls(self, context=None):
         self.starttls_called = True
+        self.starttls_context = context
 
     def login(self, username, password):
         self.login_args = (username, password)
@@ -66,8 +70,8 @@ def smtp_spy(monkeypatch):
     created = {"SMTP": [], "SMTP_SSL": []}
 
     def factory(kind):
-        def make(host, port, timeout=None):
-            inst = FakeSMTP(host, port, timeout)
+        def make(host, port, timeout=None, context=None):
+            inst = FakeSMTP(host, port, timeout, context=context)
             created[kind].append(inst)
             return inst
 
@@ -86,6 +90,11 @@ def test_send_email_starttls_and_message_shape(smtp_spy):
     assert (server.host, server.port) == ("smtp.example.com", 587)
     assert server.timeout == 30
     assert server.starttls_called
+    # starttls must get a verifying SSL context, or hostname/cert checks can
+    # silently be skipped on some Python configurations
+    assert isinstance(server.starttls_context, ssl.SSLContext)
+    assert server.starttls_context.check_hostname is True
+    assert server.starttls_context.verify_mode == ssl.CERT_REQUIRED
     assert server.login_args is None  # no creds configured → no login
     assert server.quit_called
     (msg,) = server.sent
@@ -103,6 +112,10 @@ def test_send_email_port_465_uses_ssl_without_starttls(smtp_spy):
     assert smtp_spy["SMTP"] == []
     (server,) = smtp_spy["SMTP_SSL"]
     assert server.port == 465
+    # SMTP_SSL must get a verifying SSL context too
+    assert isinstance(server.context, ssl.SSLContext)
+    assert server.context.check_hostname is True
+    assert server.context.verify_mode == ssl.CERT_REQUIRED
     assert not server.starttls_called
     assert len(server.sent) == 1
 

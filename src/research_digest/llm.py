@@ -216,9 +216,13 @@ def get_backend(config: Config) -> Union[AnthropicBackend, ClaudeCodeBackend]:
         return AnthropicBackend(_api_client())
     if choice == "claude-code":
         return ClaudeCodeBackend()
-    # "auto": prefer the API when a token is present, else the Claude Code CLI.
-    if os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"):
+    # "auto": prefer the API when any credential source resolves (env vars or
+    # an `ant auth login` profile — the same preflight the explicit "api"
+    # branch runs), else fall back to the Claude Code CLI.
+    try:
         return AnthropicBackend(_api_client())
+    except CredentialsError:
+        pass
     if shutil.which("claude"):
         return ClaudeCodeBackend()
     raise CredentialsError(

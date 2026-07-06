@@ -1,4 +1,5 @@
 import base64
+import logging
 import os
 import subprocess
 from pathlib import Path
@@ -43,6 +44,21 @@ def test_parse_github_url_tree_scopes():
     )
     # bare /tree/ with no branch falls back to the default, unscoped read
     assert parse_github_url("https://github.com/owner/repo/tree/") == ("owner", "repo", None, "")
+
+
+def test_parse_github_url_decodes_percent_encoded_segments():
+    # Browsers percent-encode tree URLs; the tree API returns decoded paths.
+    assert parse_github_url(
+        "https://github.com/owner/repo/tree/my%20branch/My%20Folder/sub%20dir"
+    ) == ("owner", "repo", "my branch", "My Folder/sub dir")
+    # non-ASCII segment
+    assert parse_github_url(
+        "https://github.com/owner/repo/tree/main/%E3%83%87%E3%83%BC%E3%82%BF"
+    ) == ("owner", "repo", "main", "データ")
+    # a plain, unencoded URL passes through unchanged
+    assert parse_github_url("https://github.com/owner/repo/tree/dev/sub/dir") == (
+        "owner", "repo", "dev", "sub/dir"
+    )
 
 
 def test_parse_github_url_blob_rejected():
@@ -178,6 +194,53 @@ def test_read_github_scoped_to_branch_and_dir():
     assert session.calls_to("/repos/o/r/pulls")
     assert any("#42" in i for i in signals.open_issues)
     assert any("#7" in p for p in signals.pull_requests)
+
+
+def test_read_github_percent_encoded_scope_matches_decoded_paths():
+    session = FakeGithubSession()
+    session.routes["/repos/o/r/git/trees/dev"] = {"tree": [
+        {"path": "My Folder/model_train.py", "type": "blob", "size": 100},
+        {"path": "other/eval.py", "type": "blob", "size": 100},
+    ]}
+    session.routes["/repos/o/r/contents/My%20Folder/model_train.py"] = {
+        "content": _b64("# TODO: scoped fetch works\nimport torch\n"),
+        "encoding": "base64",
+    }
+    signals = read_repo("https://github.com/o/r/tree/dev/My%20Folder", session=session)
+    assert signals.name == "o/r@dev:/My Folder"
+    assert signals.tree == ["model_train.py"]  # tree filter saw the decoded prefix
+    # commits path param carries the decoded prefix, not the %-encoded one
+    ((_, commit_params),) = session.calls_to("/repos/o/r/commits")
+    assert commit_params == {"per_page": MAX_COMMITS, "sha": "dev", "path": "My Folder"}
+    assert "TODO: scoped fetch works" in signals.interesting_files["model_train.py"]
+
+
+def test_read_github_truncated_tree_warns(caplog):
+    session = FakeGithubSession()
+    session.routes["/repos/o/r/git/trees/main"]["truncated"] = True
+    with caplog.at_level(logging.WARNING):
+        signals = read_repo("https://github.com/o/r", session=session)
+    assert "truncated" in caplog.text
+    assert "o/r" in caplog.text
+    assert "train.py" in signals.tree  # the read still proceeds
+
+
+def test_read_github_empty_scope_warns(caplog):
+    session = _scoped_session()
+    with caplog.at_level(logging.WARNING):
+        signals = read_repo("https://github.com/o/r/tree/dev/wrong/path", session=session)
+    assert "matched no files" in caplog.text
+    assert "wrong/path" in caplog.text
+    assert "dev" in caplog.text
+    assert signals.tree == []
+
+
+def test_read_github_normal_reads_emit_no_tree_warnings(caplog):
+    with caplog.at_level(logging.WARNING):
+        read_repo("https://github.com/o/r", session=FakeGithubSession())
+        read_repo("https://github.com/o/r/tree/dev/sub/dir", session=_scoped_session())
+    assert "truncated" not in caplog.text
+    assert "matched no files" not in caplog.text
 
 
 def test_read_github_scoped_readme_falls_back_to_repo_level():

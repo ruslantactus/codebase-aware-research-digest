@@ -101,11 +101,24 @@ def cmd_schedule(args) -> int:
     config_path = Path(args.config).resolve()
     state_dir = Path(config.state_dir)
     log_dir = state_dir if state_dir.is_absolute() else cwd / state_dir
+    # cron and launchd run with a minimal PATH (/usr/bin:/bin) that misses the
+    # `claude` binary, so subscription-backend scheduled runs would die. Embed
+    # its directory when we can resolve it; api-backend users without the CLI
+    # get the plain lines.
+    claude = shutil.which("claude")
+    sched_path = f"{Path(claude).parent}:/usr/bin:/bin" if claude else None
+    cron_env = f'PATH="{sched_path}" ' if sched_path else ""
     print("Run the digest every morning at 07:30 with cron (crontab -e):\n")
     print(
         f'  30 7 * * * mkdir -p "{log_dir}" && cd "{cwd}" && '
-        f'"{exe}" --config "{config_path}" run >> "{log_dir}/cron.log" 2>&1\n'
+        f'{cron_env}"{exe}" --config "{config_path}" run >> "{log_dir}/cron.log" 2>&1\n'
     )
+    env_block = ""
+    if sched_path:
+        env_block = (
+            "\n    <key>EnvironmentVariables</key>"
+            f"\n    <dict><key>PATH</key><string>{sched_path}</string></dict>"
+        )
     print("On macOS, a LaunchAgent survives sleep/reboots better. Save this as")
     print("~/Library/LaunchAgents/com.research-digest.daily.plist and run")
     print("`launchctl load ~/Library/LaunchAgents/com.research-digest.daily.plist`:\n")
@@ -116,7 +129,7 @@ def cmd_schedule(args) -> int:
     <key>Label</key><string>com.research-digest.daily</string>
     <key>ProgramArguments</key>
     <array><string>{exe}</string><string>--config</string><string>{config_path}</string><string>run</string></array>
-    <key>WorkingDirectory</key><string>{cwd}</string>
+    <key>WorkingDirectory</key><string>{cwd}</string>{env_block}
     <key>StartCalendarInterval</key>
     <dict><key>Hour</key><integer>7</integer><key>Minute</key><integer>30</integer></dict>
     <key>StandardOutPath</key><string>{log_dir}/launchd.log</string>

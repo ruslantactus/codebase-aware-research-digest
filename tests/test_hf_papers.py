@@ -68,10 +68,14 @@ def test_happy_path_maps_entries_and_code_urls():
     assert p.published == datetime(2026, 7, 4, 1, 23, 45, tzinfo=timezone.utc)
     assert p.abs_url == "https://arxiv.org/abs/2607.00001"
     assert p.pdf_url == "https://arxiv.org/pdf/2607.00001"
-    # githubRepo preferred over projectPage
+    # githubRepo is the code link; projectPage is kept separate — a project
+    # page (often a demo/marketing site) must never masquerade as code.
     assert p.code_url == "https://github.com/x/y"
-    assert papers[1].code_url == "https://x.github.io/z"
+    assert p.project_url == "https://x.github.io/y"
+    assert papers[1].code_url is None
+    assert papers[1].project_url == "https://x.github.io/z"
     assert papers[2].code_url is None
+    assert papers[2].project_url is None
     url, params = session.calls[0]
     assert url == API_URL
     assert params == {"date": "2026-07-05", "limit": 100}

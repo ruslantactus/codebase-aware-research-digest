@@ -6,6 +6,7 @@ from research_digest.models import ProfileDraft, ProjectProfile, RepoSignals
 from research_digest.profiler import (
     build_profile,
     get_profile,
+    is_fresh,
     load_cached_profile,
     save_profile,
     signals_block,
@@ -137,6 +138,49 @@ def test_get_profile_rebuilds_when_repo_list_changes(tmp_path, fake_backend_fact
     assert calls == [1]
     assert got.repos == ["a"]
     assert load_cached_profile(tmp_path).repos == ["a"]
+
+
+def test_is_fresh_accepts_injected_clock():
+    profile = ProjectProfile(
+        **DRAFT.model_dump(),
+        generated_at=datetime(2026, 7, 1, tzinfo=timezone.utc),
+        sources=["x"],
+    )
+    assert is_fresh(profile, 24, [], now=datetime(2026, 7, 1, 12, tzinfo=timezone.utc))
+    assert not is_fresh(profile, 24, [], now=datetime(2026, 7, 3, tzinfo=timezone.utc))
+
+
+def test_get_profile_rebuilds_when_repos_removed_entirely(tmp_path, fake_backend_factory):
+    # The cache was built from a repo that has since been removed from the
+    # config. An empty repo list yields no signals, but that must NOT trigger
+    # the keep-stale-cache guard — the profile is rebuilt in
+    # seed-description-only mode instead of resurrecting the removed repo.
+    cfg = Config.model_validate({"state_dir": str(tmp_path)})  # repos: []
+    stale = ProjectProfile(
+        **DRAFT.model_dump(), generated_at=datetime.now(timezone.utc),
+        sources=["x"], repos=["removed"],
+    )
+    save_profile(stale, tmp_path)
+    backend = fake_backend_factory([DRAFT])
+    got = get_profile(backend, cfg, lambda: [])  # no repos -> no signals
+    assert backend.calls  # rebuilt via the LLM, not served from the stale cache
+    assert got.repos == []
+    assert load_cached_profile(tmp_path).repos == []
+
+
+def test_get_profile_keeps_stale_cache_when_repo_signals_fail(tmp_path, fake_backend_factory):
+    # Repos ARE configured but signal loading came back empty (e.g. GitHub
+    # outage): a stale profile still beats none.
+    cfg = Config.model_validate({"state_dir": str(tmp_path), "repos": ["a"]})
+    stale = ProjectProfile(
+        **DRAFT.model_dump(),
+        generated_at=datetime.now(timezone.utc) - timedelta(hours=48),
+        sources=["x"], repos=["a"],
+    )
+    save_profile(stale, tmp_path)
+    backend = fake_backend_factory([])  # any LLM call would fail
+    got = get_profile(backend, cfg, lambda: [])
+    assert got == stale
 
 
 def _write_legacy_profile(state_dir):

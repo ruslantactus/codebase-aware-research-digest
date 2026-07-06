@@ -221,6 +221,20 @@ def test_analyze_prefers_source_verified_code_url(fake_backend_factory, make_pap
     assert by_id["2507.00002"] == "https://github.com/llm/fallback"     # LLM fallback
 
 
+def test_analyze_threads_project_url_onto_digest_item(fake_backend_factory, make_paper):
+    papers = [
+        make_paper("2507.00001", project_url="https://x.github.io/y"),
+        make_paper("2507.00002"),
+    ]
+    backend = fake_backend_factory([_assessment(), _assessment()])
+    items, _ = analyze_papers(
+        backend, model="m", profile=PROFILE, papers=papers, filter_cfg=FilterConfig()
+    )
+    by_id = {i.paper.arxiv_id: i.project_url for i in items}
+    assert by_id["2507.00001"] == "https://x.github.io/y"
+    assert by_id["2507.00002"] is None
+
+
 def test_analyze_raises_when_every_paper_fails(fake_backend_factory, make_paper):
     papers = [make_paper("2507.00001"), make_paper("2507.00002")]
     backend = fake_backend_factory([RuntimeError("down"), RuntimeError("down")])

@@ -121,7 +121,11 @@ def analyze_papers(
         ):
             log.info("Below score bar: %s", paper.arxiv_id)
             continue
-        items.append(DigestItem(paper=paper, assessment=assessment))
+        items.append(
+            DigestItem(
+                paper=paper, assessment=assessment, project_url=paper.project_url
+            )
+        )
     if papers and len(failed_ids) == len(papers):
         raise RuntimeError(
             f"Analysis failed for all {len(papers)} paper(s); aborting the run"

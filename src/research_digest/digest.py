@@ -9,6 +9,8 @@ def _render_item(index: int, item: DigestItem) -> str:
     links = [f"[abstract]({p.abs_url})", f"[pdf]({p.pdf_url})"]
     if a.code_url:
         links.append(f"[code]({a.code_url})")
+    if item.project_url:
+        links.append(f"[project page]({item.project_url})")
     lines = [
         f"## {index}. {p.title} (arXiv:{p.arxiv_id})",
         "",
@@ -30,13 +32,18 @@ def _render_item(index: int, item: DigestItem) -> str:
 
 
 def render_digest(digest: Digest) -> str:
+    # Prefer the pipeline's honest source label (e.g. mentions HF daily papers
+    # when merged in); fall back to the arXiv categories for older callers.
+    source = digest.source_label or (
+        f"in {', '.join(digest.categories)}" if digest.categories else ""
+    )
     header = [
         f"# Research Digest — {digest.run_date.isoformat()}",
         "",
         f"**Project:** {digest.project_name} — {digest.profile_summary}",
         "",
         f"**Scanned:** {digest.papers_scanned} new papers"
-        + (f" in {', '.join(digest.categories)}" if digest.categories else "")
+        + (f" {source}" if source else "")
         + f" · **Passed triage:** {digest.papers_triaged}"
         + f" · **Kept:** {len(digest.items)}",
         "",

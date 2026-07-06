@@ -1,3 +1,4 @@
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -136,6 +137,44 @@ def test_schedule_embeds_config_path_and_mkdir(tmp_path, monkeypatch, capsys):
     # launchd plist: same config and resolved log path
     assert f"<string>--config</string><string>{config_path}</string>" in out
     assert f"<string>{log_dir}/launchd.log</string>" in out
+
+
+def _plist_root(out):
+    """Parse the plist portion of the schedule output; fails if invalid XML."""
+    plist = out[out.index("<?xml"):]
+    return ET.fromstring(plist.encode())  # bytes: str + encoding decl is rejected
+
+
+def test_schedule_embeds_claude_dir_in_path(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config.yaml").write_text("project:\n  name: x\n")
+    fake_dir = tmp_path / "fakebin"
+
+    def fake_which(name):
+        return str(fake_dir / "claude") if name == "claude" else None
+
+    monkeypatch.setattr(cli.shutil, "which", fake_which)
+    assert cli.main(["schedule"]) == 0
+    out = capsys.readouterr().out
+    path_value = f"{fake_dir}:/usr/bin:/bin"
+    # cron: inline PATH assignment right before the command
+    assert f'PATH="{path_value}" ' in out
+    # launchd: EnvironmentVariables dict with the same PATH, still valid XML
+    assert "<key>EnvironmentVariables</key>" in out
+    assert f"<key>PATH</key><string>{path_value}</string>" in out
+    _plist_root(out)
+
+
+def test_schedule_without_claude_binary_omits_path(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config.yaml").write_text("project:\n  name: x\n")
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    assert cli.main(["schedule"]) == 0
+    out = capsys.readouterr().out
+    assert "PATH=" not in out
+    assert "EnvironmentVariables" not in out
+    assert "30 7 * * * mkdir -p" in out  # cron line intact
+    _plist_root(out)  # plist stays valid XML
 
 
 def test_schedule_absolute_state_dir_not_doubled(tmp_path, monkeypatch, capsys):

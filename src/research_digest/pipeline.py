@@ -15,7 +15,7 @@ from .digest import render_digest
 from .hf_papers import fetch_daily_papers
 from .memory import Memory
 from .models import Digest, Paper
-from .profiler import get_profile, load_cached_profile
+from .profiler import get_profile, is_fresh, load_cached_profile
 from .repo_reader import read_repos
 from .triage import triage_papers
 
@@ -24,7 +24,7 @@ log = logging.getLogger(__name__)
 
 def _merge_papers(arxiv_papers: list[Paper], hf_papers: list[Paper]) -> list[Paper]:
     """Union of both sources. On duplicate ids the arXiv copy wins, but inherits
-    the HF code_url when it has none of its own (papers that ship code)."""
+    the HF code_url/project_url when it has none of its own."""
     by_id = {p.arxiv_id: p for p in arxiv_papers}
     merged = list(arxiv_papers)
     for paper in hf_papers:
@@ -32,9 +32,20 @@ def _merge_papers(arxiv_papers: list[Paper], hf_papers: list[Paper]) -> list[Pap
         if kept is None:
             by_id[paper.arxiv_id] = paper
             merged.append(paper)
-        elif paper.code_url and not kept.code_url:
-            kept.code_url = paper.code_url
+        else:
+            if paper.code_url and not kept.code_url:
+                kept.code_url = paper.code_url
+            if paper.project_url and not kept.project_url:
+                kept.project_url = paper.project_url
     return merged
+
+
+def _source_label(categories: list[str], hf_merged: bool) -> str:
+    """Header label for where the scanned papers actually came from."""
+    cats = ", ".join(categories)
+    if hf_merged:
+        return f"(arXiv: {cats} + HF daily papers)" if cats else "(HF daily papers)"
+    return f"in {cats}" if cats else ""
 
 
 def run_pipeline(
@@ -57,6 +68,7 @@ def run_pipeline(
         config.arxiv.max_results,
         now=now,
     )
+    hf_merged = False
     if config.sources.hf_daily_papers:
         # Secondary source; any failure degrades the run to arXiv-only.
         try:
@@ -67,6 +79,8 @@ def run_pipeline(
             log.warning("HF daily papers fetch failed (%s); continuing with arXiv only", exc)
         else:
             papers = _merge_papers(papers, hf_papers)
+            hf_merged = True
+    source_label = _source_label(config.arxiv.categories, hf_merged)
     unseen = memory.filter_unseen(papers)
     log.info(
         "%d fetched, %d unseen (%d already in memory)",
@@ -77,7 +91,14 @@ def run_pipeline(
         cached = load_cached_profile(config.state_dir)
         if cached:
             age_h = (now - cached.generated_at).total_seconds() / 3600
-            status = f"{age_h:.1f}h old ({'fresh' if age_h < config.profile.max_age_hours else 'stale'})"
+            # Same freshness test the real run uses (age AND repo list).
+            if is_fresh(cached, config.profile.max_age_hours, config.repos, now=now):
+                verdict = "fresh"
+            elif age_h < config.profile.max_age_hours:
+                verdict = "stale (repo list changed)"
+            else:
+                verdict = "stale"
+            status = f"{age_h:.1f}h old, {verdict}"
         else:
             status = "missing (will be built on the first real run)"
         log.info(
@@ -99,6 +120,7 @@ def run_pipeline(
             project_name=config.project.name,
             profile_summary=cached.summary if cached else "",
             categories=config.arxiv.categories,
+            source_label=source_label,
             papers_scanned=0,
             papers_triaged=0,
             items=[],
@@ -151,6 +173,7 @@ def run_pipeline(
         project_name=config.project.name,
         profile_summary=profile.summary,
         categories=config.arxiv.categories,
+        source_label=source_label,
         papers_scanned=len(unseen),
         papers_triaged=len(triaged),
         items=items,

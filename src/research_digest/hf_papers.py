@@ -62,7 +62,10 @@ def _entry_to_paper(entry) -> Optional[Paper]:
         published=published,
         abs_url=f"https://arxiv.org/abs/{arxiv_id}",
         pdf_url=f"https://arxiv.org/pdf/{arxiv_id}",
-        code_url=_first_url(info.get("githubRepo"), info.get("projectPage")),
+        # githubRepo is genuinely code; projectPage is often a demo/marketing
+        # page, so keep it separate instead of passing it off as a code link.
+        code_url=_first_url(info.get("githubRepo")),
+        project_url=_first_url(info.get("projectPage")),
     )
 
 

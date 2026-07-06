@@ -130,6 +130,30 @@ def test_dry_run_makes_no_llm_calls_and_writes_nothing(tmp_path, monkeypatch, fa
     assert Memory.load(cfg.state_dir).seen_count == 0
 
 
+def test_dry_run_reports_stale_when_repo_list_changed(
+    tmp_path, monkeypatch, fake_backend_factory, make_paper, caplog
+):
+    # The cache is fresh by age but was built from a different repo list; the
+    # real run would rebuild, so the dry-run label must not claim "fresh".
+    cfg = _seed(tmp_path, monkeypatch, make_paper)  # cached profile has repos=[]
+    cfg.repos = ["https://github.com/o/r"]
+    with caplog.at_level("INFO"):
+        path = pipeline.run_pipeline(cfg, dry_run=True, backend=fake_backend_factory([]))
+    assert path is None
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("stale (repo list changed)" in m for m in messages)
+    assert not any("fresh" in m for m in messages)
+
+
+def test_dry_run_reports_fresh_when_age_and_repos_match(
+    tmp_path, monkeypatch, fake_backend_factory, make_paper, caplog
+):
+    cfg = _seed(tmp_path, monkeypatch, make_paper)  # repos=[] on both sides
+    with caplog.at_level("INFO"):
+        pipeline.run_pipeline(cfg, dry_run=True, backend=fake_backend_factory([]))
+    assert any("fresh" in r.getMessage() for r in caplog.records)
+
+
 def test_paper_omitted_by_triage_stays_unseen(tmp_path, monkeypatch, fake_backend_factory, make_paper):
     # Triage returns a verdict for only one of two papers; the omitted one
     # must NOT be marked seen so the next run retries it.
@@ -179,8 +203,13 @@ def test_hf_merge_keeps_arxiv_copy_and_enriches_code_url(
         make_paper("2507.00002", title="Loser"),
     ]
     hf_papers = [
-        # Overlaps an arXiv paper: HF metadata must lose, but its code link wins.
-        make_paper("2507.00001", title="HF Duplicate", code_url="https://github.com/x/y"),
+        # Overlaps an arXiv paper: HF metadata must lose, but its code and
+        # project-page links win.
+        make_paper(
+            "2507.00001", title="HF Duplicate",
+            code_url="https://github.com/x/y",
+            project_url="https://x.github.io/y",
+        ),
         make_paper("2507.00099", title="HF Gem", code_url="https://github.com/x/gem"),
     ]
     monkeypatch.setattr(pipeline, "fetch_recent_papers", lambda *a, **k: arxiv_papers)
@@ -215,8 +244,10 @@ def test_hf_merge_keeps_arxiv_copy_and_enriches_code_url(
     assert set(by_id) == {"2507.00001", "2507.00002", "2507.00099"}
     assert by_id["2507.00001"].title == "Winner"  # arXiv copy kept
     assert by_id["2507.00001"].code_url == "https://github.com/x/y"  # HF enrichment
+    assert by_id["2507.00001"].project_url == "https://x.github.io/y"  # ditto
     text = path.read_text()
-    assert "**Scanned:** 3 new papers" in text  # merged total, honestly counted
+    # Merged total, honestly counted AND honestly attributed to both sources.
+    assert "**Scanned:** 3 new papers (arXiv: cs.RO + HF daily papers)" in text
     assert "HF Gem" in text  # HF-only paper flows through triage + analysis
 
 
@@ -243,7 +274,11 @@ def test_hf_fetch_failure_degrades_to_arxiv_only(
     )
     with caplog.at_level("WARNING"):
         path = pipeline.run_pipeline(cfg, backend=backend)
-    assert path is not None and "Winner" in path.read_text()
+    assert path is not None
+    text = path.read_text()
+    assert "Winner" in text
+    # HF never made it into the run, so the header must not claim it did.
+    assert "**Scanned:** 2 new papers in cs.RO" in text
     assert any("HF daily papers fetch failed" in r.message for r in caplog.records)
 
 

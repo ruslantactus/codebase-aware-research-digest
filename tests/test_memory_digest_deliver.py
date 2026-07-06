@@ -67,6 +67,45 @@ def test_render_digest_with_items(make_paper):
     assert "pain point: slow sampling" in md
 
 
+def test_render_item_links_project_page_separately_from_code(make_paper):
+    item = DigestItem(
+        paper=make_paper(title="With Demo Site"),
+        assessment=PaperAssessment(
+            include=True, relevance=8, actionability=7, impact_vs_effort=6,
+            code_url="https://github.com/x/y",
+        ),
+        project_url="https://x.github.io/y",
+    )
+    md = render_digest(_digest([item]))
+    assert "[code](https://github.com/x/y) · [project page](https://x.github.io/y)" in md
+
+
+def test_render_item_project_page_without_code(make_paper):
+    item = DigestItem(
+        paper=make_paper(title="Demo Only"),
+        assessment=PaperAssessment(
+            include=True, relevance=8, actionability=7, impact_vs_effort=6,
+        ),
+        project_url="https://x.github.io/z",
+    )
+    md = render_digest(_digest([item]))
+    assert "[project page](https://x.github.io/z)" in md
+    assert "[code]" not in md  # a project page must not be dressed up as code
+
+
+def test_render_header_uses_source_label_when_set():
+    d = _digest([])
+    d.source_label = "(arXiv: cs.RO + HF daily papers)"
+    md = render_digest(d)
+    assert "**Scanned:** 100 new papers (arXiv: cs.RO + HF daily papers)" in md
+    assert " in cs.RO" not in md
+
+
+def test_render_header_falls_back_to_categories():
+    md = render_digest(_digest([]))  # no source_label set
+    assert "**Scanned:** 100 new papers in cs.RO" in md
+
+
 def test_render_empty_digest():
     md = render_digest(_digest([]))
     assert "Nothing cleared the bar today" in md
@@ -147,6 +186,40 @@ def test_adopted_papers_is_all_time_and_note_optional(tmp_path, make_paper):
     assert "[ADOPTED]" not in mem.recent_feedback()  # windowed view moved on
     assert mem.adopted_papers() == ["- Old Adopt (2507.00001)"]  # durable, no trailing note
     assert Memory.load(tmp_path / "empty").adopted_papers() == []
+
+
+def test_adopted_papers_rerate_updates_single_line(tmp_path, make_paper):
+    mem = Memory.load(tmp_path)
+    mem.record_run(date(2026, 7, 5), [make_paper("2507.00001", title="Shipped")], set())
+    mem.add_rating("2507.00001", "adopted", note="v1 in prod")
+    mem.add_rating("2507.00001", "adopted", note="now also in the planner")
+    assert mem.adopted_papers() == ["- Shipped (2507.00001) — now also in the planner"]
+
+
+def test_adopted_papers_later_down_rating_retracts_adoption(tmp_path, make_paper):
+    mem = Memory.load(tmp_path)
+    mem.record_run(date(2026, 7, 5), [make_paper("2507.00001", title="Regretted")], set())
+    mem.add_rating("2507.00001", "adopted", note="in prod")
+    mem.add_rating("2507.00001", "down", note="ripped out, too slow")
+    assert mem.adopted_papers() == []
+    # ...and adopting it again afterwards restores it with the fresh note.
+    mem.add_rating("2507.00001", "adopted", note="back in after the fix")
+    assert mem.adopted_papers() == ["- Regretted (2507.00001) — back in after the fix"]
+
+
+def test_adopted_papers_keeps_order_for_distinct_ids(tmp_path, make_paper):
+    mem = Memory.load(tmp_path)
+    mem.record_run(
+        date(2026, 7, 5),
+        [make_paper("2507.00001", title="First"), make_paper("2507.00002", title="Second")],
+        set(),
+    )
+    mem.add_rating("2507.00001", "adopted")
+    mem.add_rating("2507.00002", "adopted")
+    assert mem.adopted_papers() == [
+        "- First (2507.00001)",
+        "- Second (2507.00002)",
+    ]
 
 
 def test_legacy_ratings_file_without_adopted_still_loads(tmp_path):
