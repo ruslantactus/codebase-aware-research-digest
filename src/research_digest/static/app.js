@@ -985,10 +985,15 @@ function paperCard(item) {
   } else {
     titleEl.append(document.createTextNode(String(title)));
   }
+  const published = pick(paper, ['published', 'published_at']) || pick(item, ['published']);
+  const pubDate = typeof published === 'string' && /^\d{4}-\d{2}-\d{2}/.test(published)
+    ? published.slice(0, 10)
+    : null;
   const head = el('header', { class: 'paper-head' },
     el('div', { class: 'paper-title-row' },
       titleEl,
-      arxivId ? el('span', { class: 'chip chip-id' }, 'arXiv:' + arxivId) : null));
+      arxivId ? el('span', { class: 'chip chip-id' }, 'arXiv:' + arxivId) : null,
+      pubDate ? el('span', { class: 'chip chip-id', title: 'Publication date' }, 'Published ' + pubDate) : null));
 
   const authors = pick(paper, ['authors']) || pick(item, ['authors']);
   if (present(authors)) {
