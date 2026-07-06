@@ -54,13 +54,30 @@ MAX_PRS = 20
 MAX_DOC_FILES = 5
 
 
-def parse_github_url(url: str) -> tuple[str, str]:
-    m = re.search(r"github\.com[/:]([^/]+)/([^/#?]+)", url)
+def parse_github_url(url: str) -> tuple[str, str, Optional[str], str]:
+    """Parse a GitHub URL into (owner, repo, branch, path_prefix).
+
+    Plain repo URLs yield branch=None (default branch) and path_prefix=""
+    (whole repo). For "/tree/" URLs the first segment after "/tree/" is the
+    branch and the remainder is the directory prefix. Known limitation:
+    branch names containing "/" are not supported via URL — GitHub's own
+    tree URLs are ambiguous there. "/blob/" URLs name a single file and are
+    rejected.
+    """
+    m = re.search(r"github\.com[/:]([^/]+)/([^/#?]+)(/[^#?]*)?", url)
     if not m:
         raise ValueError(f"Not a GitHub repo URL: {url}")
     owner, repo = m.group(1), m.group(2)
-    repo = re.sub(r"\.git$", "", repo).rstrip("/")
-    return owner, repo
+    repo = re.sub(r"\.git$", "", repo)
+    branch: Optional[str] = None
+    prefix = ""
+    rest = (m.group(3) or "").strip("/").split("/")
+    if rest[0] == "blob":
+        raise ValueError(f"Not a GitHub repo URL (blob URLs name a single file): {url}")
+    if rest[0] == "tree" and len(rest) > 1 and rest[1]:
+        branch = rest[1]
+        prefix = "/".join(rest[2:])
+    return owner, repo, branch, prefix
 
 
 def _excluded(path: str) -> bool:
@@ -112,8 +129,9 @@ def _gh_get(session, url: str, params: Optional[dict] = None):
         return None
 
 
-def _gh_file(session, owner: str, repo: str, path: str) -> Optional[str]:
-    data = _gh_get(session, f"{GITHUB_API}/repos/{owner}/{repo}/contents/{quote(path)}")
+def _gh_file(session, owner: str, repo: str, path: str, ref: Optional[str] = None) -> Optional[str]:
+    params = {"ref": ref} if ref else None
+    data = _gh_get(session, f"{GITHUB_API}/repos/{owner}/{repo}/contents/{quote(path)}", params)
     if not data or data.get("encoding") != "base64":
         return None
     try:
@@ -123,7 +141,7 @@ def _gh_file(session, owner: str, repo: str, path: str) -> Optional[str]:
 
 
 def _read_github(url: str, token: Optional[str], session=None) -> RepoSignals:
-    owner, repo = parse_github_url(url)
+    owner, repo, branch, prefix = parse_github_url(url)
     if session is None:
         session = requests.Session()
         session.headers.update({
@@ -138,22 +156,22 @@ def _read_github(url: str, token: Optional[str], session=None) -> RepoSignals:
     meta = _gh_get(session, base) or {}
     default_branch = meta.get("default_branch", "main")
 
-    readme = ""
-    readme_data = _gh_get(session, f"{base}/readme")
-    if readme_data and readme_data.get("encoding") == "base64":
-        readme = base64.b64decode(readme_data.get("content", "")).decode(
-            "utf-8", errors="replace"
-        )[:MAX_README]
-
     languages = list((_gh_get(session, f"{base}/languages") or {}).keys())
 
+    commit_params = {"per_page": MAX_COMMITS}
+    if branch:
+        commit_params["sha"] = branch  # /commits accepts a branch name as sha
+    if prefix:
+        commit_params["path"] = prefix  # motion signal reflects the scoped subtree
     commits = []
-    for c in (_gh_get(session, f"{base}/commits", {"per_page": MAX_COMMITS}) or []):
+    for c in (_gh_get(session, f"{base}/commits", commit_params) or []):
         lines = (c.get("commit", {}).get("message") or "").splitlines()
         msg = lines[0] if lines else ""
         date = (c.get("commit", {}).get("author") or {}).get("date", "")[:10]
         commits.append(f"{c.get('sha', '')[:7]} {date} {msg}")
 
+    # Issues and PRs have no branch/directory dimension on GitHub, so they
+    # stay repo-wide regardless of scope.
     prs = []
     for p in (_gh_get(session, f"{base}/pulls", {"state": "open", "per_page": 30}) or []):
         body = " ".join((p.get("body") or "").split())[:200]
@@ -171,24 +189,59 @@ def _read_github(url: str, token: Optional[str], session=None) -> RepoSignals:
         if len(issues) >= MAX_ISSUES:
             break
 
-    tree_data = _gh_get(session, f"{base}/git/trees/{default_branch}", {"recursive": "1"}) or {}
+    tree_data = _gh_get(
+        session, f"{base}/git/trees/{branch or default_branch}", {"recursive": "1"}
+    ) or {}
     blobs = [
         t for t in tree_data.get("tree", [])
         if t.get("type") == "blob" and not _excluded(t.get("path", ""))
     ]
+    if prefix:
+        # Keep only the scoped subtree and re-key paths relative to the
+        # prefix so the selection heuristics and the tree sample see a
+        # coherent map; the scope itself is recorded in the signals name.
+        blobs = [
+            {**b, "path": b["path"][len(prefix) + 1:]}
+            for b in blobs
+            if b["path"].startswith(prefix + "/")
+        ]
     tree = [b["path"] for b in blobs][:MAX_TREE]
+
+    def _fetch(rel_path: str) -> Optional[str]:
+        full = f"{prefix}/{rel_path}" if prefix else rel_path
+        return _gh_file(session, owner, repo, full, ref=branch)
+
+    readme = ""
+    if prefix:
+        # Prefer a README that lives inside the scoped directory.
+        candidates = sorted(
+            (b["path"] for b in blobs
+             if "/" not in b["path"] and b["path"].lower().startswith("readme")),
+            key=lambda p: (Path(p).suffix.lower() != ".md", p.lower()),
+        )
+        for candidate in candidates:
+            content = _fetch(candidate)
+            if content:
+                readme = content[:MAX_README]
+                break
+    if not readme:
+        readme_data = _gh_get(session, f"{base}/readme", {"ref": branch} if branch else None)
+        if readme_data and readme_data.get("encoding") == "base64":
+            readme = base64.b64decode(readme_data.get("content", "")).decode(
+                "utf-8", errors="replace"
+            )[:MAX_README]
 
     manifests: dict[str, str] = {}
     for b in blobs:
         p = Path(b["path"])
         if p.name in MANIFEST_NAMES and len(p.parts) <= 2:
-            content = _gh_file(session, owner, repo, b["path"])
+            content = _fetch(b["path"])
             if content:
                 manifests[b["path"]] = content[:MAX_FILE_BYTES]
 
     docs: dict[str, str] = {}
     for path in _select_doc_paths([b["path"] for b in blobs]):
-        content = _gh_file(session, owner, repo, path)
+        content = _fetch(path)
         if content:
             docs[path] = content[:MAX_FILE_BYTES]
 
@@ -202,14 +255,20 @@ def _read_github(url: str, token: Optional[str], session=None) -> RepoSignals:
         if p.suffix in SOURCE_EXTS and INTERESTING_NAME.search(p.stem) and (
             b.get("size") or 0
         ) <= MAX_FILE_BYTES:
-            content = _gh_file(session, owner, repo, b["path"])
+            content = _fetch(b["path"])
             if content:
                 interesting[b["path"]] = content[:MAX_FILE_BYTES]
 
     todos = _scan_todos({**{"README": readme}, **manifests, **interesting})
 
+    name = f"{owner}/{repo}"
+    if branch:
+        name += f"@{branch}"
+    if prefix:
+        name += f":/{prefix}"
+
     return RepoSignals(
-        name=f"{owner}/{repo}",
+        name=name,
         source=url,
         description=meta.get("description"),
         readme=readme,

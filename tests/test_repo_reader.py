@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from research_digest.repo_reader import (
+    MAX_COMMITS,
     MAX_DOC_FILES,
     MAX_ISSUES,
     MAX_PRS,
@@ -22,9 +23,33 @@ def _b64(text):
 
 
 def test_parse_github_url():
-    assert parse_github_url("https://github.com/owner/repo") == ("owner", "repo")
-    assert parse_github_url("https://github.com/owner/repo.git") == ("owner", "repo")
-    assert parse_github_url("https://github.com/owner/repo/") == ("owner", "repo")
+    assert parse_github_url("https://github.com/owner/repo") == ("owner", "repo", None, "")
+    assert parse_github_url("https://github.com/owner/repo.git") == ("owner", "repo", None, "")
+    assert parse_github_url("https://github.com/owner/repo/") == ("owner", "repo", None, "")
+
+
+def test_parse_github_url_tree_scopes():
+    assert parse_github_url("https://github.com/owner/repo/tree/mybranch") == (
+        "owner", "repo", "mybranch", ""
+    )
+    assert parse_github_url("https://github.com/owner/repo/tree/mybranch/sub/dir") == (
+        "owner", "repo", "mybranch", "sub/dir"
+    )
+    assert parse_github_url("https://github.com/owner/repo/tree/mybranch/sub/dir/") == (
+        "owner", "repo", "mybranch", "sub/dir"
+    )
+    assert parse_github_url("https://github.com/owner/repo/tree/v1.2/a/b/c") == (
+        "owner", "repo", "v1.2", "a/b/c"
+    )
+    # bare /tree/ with no branch falls back to the default, unscoped read
+    assert parse_github_url("https://github.com/owner/repo/tree/") == ("owner", "repo", None, "")
+
+
+def test_parse_github_url_blob_rejected():
+    with pytest.raises(ValueError):
+        parse_github_url("https://github.com/owner/repo/blob/main/train.py")
+    with pytest.raises(ValueError):
+        parse_github_url("https://example.com/owner/repo")
 
 
 class FakeGithubSession:
@@ -61,12 +86,17 @@ class FakeGithubSession:
             "/repos/o/r": {"description": "robot arm policies", "default_branch": "main"},
         }
         self.headers = {}
+        self.calls = []  # (url, params) for every request, for scope assertions
 
     def get(self, url, params=None, timeout=None):
+        self.calls.append((url, params))
         for suffix, payload in self.routes.items():
             if url.endswith(suffix) or (suffix in url and "git/trees" in suffix):
                 return SimpleNamespace(status_code=200, json=lambda p=payload: p)
         return SimpleNamespace(status_code=404, json=lambda: {})
+
+    def calls_to(self, suffix):
+        return [(url, params) for url, params in self.calls if url.endswith(suffix)]
 
 
 def test_read_github_repo():
@@ -88,6 +118,115 @@ def test_read_github_repo():
     assert "train.py" in signals.interesting_files
     assert any("TODO: speed up sampling" in t for t in signals.todos)
     assert "node_modules/junk.js" not in signals.tree
+
+
+def _scoped_session():
+    """FakeGithubSession with a 'dev' branch tree that has a sub/dir subtree."""
+    session = FakeGithubSession()
+    session.routes["/repos/o/r/git/trees/dev"] = {"tree": [
+        {"path": "train.py", "type": "blob", "size": 100},
+        {"path": "README.md", "type": "blob", "size": 40},
+        {"path": "sub/other/eval.py", "type": "blob", "size": 100},
+        {"path": "sub/dir/model_train.py", "type": "blob", "size": 100},
+        {"path": "sub/dir/requirements.txt", "type": "blob", "size": 50},
+        {"path": "sub/dir/README.md", "type": "blob", "size": 40},
+        {"path": "sub/dir/DESIGN.md", "type": "blob", "size": 60},
+        {"path": "sub/dir/docs/architecture.md", "type": "blob", "size": 70},
+    ]}
+    session.routes.update({
+        "/repos/o/r/contents/sub/dir/model_train.py": {"content": _b64("# TODO: tune scoped model\nimport torch\n"), "encoding": "base64"},
+        "/repos/o/r/contents/sub/dir/requirements.txt": {"content": _b64("torch==2.1\n"), "encoding": "base64"},
+        "/repos/o/r/contents/sub/dir/README.md": {"content": _b64("# Scoped readme\nsubproject docs"), "encoding": "base64"},
+        "/repos/o/r/contents/sub/dir/DESIGN.md": {"content": _b64("scoped design"), "encoding": "base64"},
+        "/repos/o/r/contents/sub/dir/docs/architecture.md": {"content": _b64("scoped architecture"), "encoding": "base64"},
+    })
+    return session
+
+
+def test_read_github_scoped_to_branch_and_dir():
+    session = _scoped_session()
+    signals = read_repo("https://github.com/o/r/tree/dev/sub/dir", session=session)
+
+    assert signals.name == "o/r@dev:/sub/dir"
+    # tree filtered to the prefix, paths relative to it
+    assert set(signals.tree) == {
+        "model_train.py", "requirements.txt", "README.md", "DESIGN.md",
+        "docs/architecture.md",
+    }
+    # commits reflect the scoped subtree
+    ((_, commit_params),) = session.calls_to("/repos/o/r/commits")
+    assert commit_params == {"per_page": MAX_COMMITS, "sha": "dev", "path": "sub/dir"}
+    # the branch is the tree-ish, not the default branch
+    assert session.calls_to("/repos/o/r/git/trees/dev")
+    assert not session.calls_to("/repos/o/r/git/trees/main")
+    # manifests/docs/interesting selected from scope only, keyed relative
+    assert list(signals.manifests) == ["requirements.txt"]
+    assert set(signals.docs) == {"DESIGN.md", "docs/architecture.md"}
+    assert list(signals.interesting_files) == ["model_train.py"]
+    assert any("TODO: tune scoped model" in t for t in signals.todos)
+    # every contents fetch stays inside the prefix and carries the ref
+    contents_calls = [(u, p) for u, p in session.calls if "/contents/" in u]
+    assert contents_calls
+    for url, params in contents_calls:
+        assert "/contents/sub/dir/" in url
+        assert params == {"ref": "dev"}
+    # README inside the prefix wins; repo-level /readme never fetched
+    assert "subproject docs" in signals.readme
+    assert not session.calls_to("/repos/o/r/readme")
+    # issues and PRs stay repo-wide
+    assert session.calls_to("/repos/o/r/issues")
+    assert session.calls_to("/repos/o/r/pulls")
+    assert any("#42" in i for i in signals.open_issues)
+    assert any("#7" in p for p in signals.pull_requests)
+
+
+def test_read_github_scoped_readme_falls_back_to_repo_level():
+    session = _scoped_session()
+    del session.routes["/repos/o/r/contents/sub/dir/README.md"]
+    session.routes["/repos/o/r/git/trees/dev"]["tree"] = [
+        b for b in session.routes["/repos/o/r/git/trees/dev"]["tree"]
+        if b["path"] != "sub/dir/README.md"
+    ]
+    signals = read_repo("https://github.com/o/r/tree/dev/sub/dir", session=session)
+    assert "ACT policy" in signals.readme  # repo-level fallback
+    ((_, readme_params),) = session.calls_to("/repos/o/r/readme")
+    assert readme_params == {"ref": "dev"}
+
+
+def test_read_github_branch_only():
+    session = FakeGithubSession()
+    session.routes["/repos/o/r/git/trees/dev"] = session.routes.pop("/repos/o/r/git/trees/main")
+    signals = read_repo("https://github.com/o/r/tree/dev", session=session)
+
+    assert signals.name == "o/r@dev"
+    assert "train.py" in signals.tree  # whole repo, paths unchanged
+    ((_, commit_params),) = session.calls_to("/repos/o/r/commits")
+    assert commit_params == {"per_page": MAX_COMMITS, "sha": "dev"}
+    assert "path" not in commit_params
+    # no prefix → repo-level README, but pinned to the branch
+    ((_, readme_params),) = session.calls_to("/repos/o/r/readme")
+    assert readme_params == {"ref": "dev"}
+    assert "ACT policy" in signals.readme
+    for url, params in session.calls:
+        if "/contents/" in url:
+            assert params == {"ref": "dev"}
+    assert "train.py" in signals.interesting_files
+
+
+def test_read_github_unscoped_sends_no_scope_params():
+    session = FakeGithubSession()
+    signals = read_repo("https://github.com/o/r", session=session)
+
+    assert signals.name == "o/r"
+    ((_, commit_params),) = session.calls_to("/repos/o/r/commits")
+    assert commit_params == {"per_page": MAX_COMMITS}
+    ((_, readme_params),) = session.calls_to("/repos/o/r/readme")
+    assert readme_params is None
+    contents_calls = [(u, p) for u, p in session.calls if "/contents/" in u]
+    assert contents_calls
+    for _, params in contents_calls:
+        assert params is None
+    assert session.calls_to("/repos/o/r/git/trees/main")
 
 
 def test_read_local_repo(tmp_path, monkeypatch):
