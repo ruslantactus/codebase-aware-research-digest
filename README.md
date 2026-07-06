@@ -1,37 +1,43 @@
 # Codebase-Aware Research Digest
 
-A daily research-monitoring system that understands what your team is actually
-building, filters the day's new arXiv papers against your real code, and tells
+A daily research-monitoring system that understands what you are actually
+building, filters the day's new papers against your real code, and tells
 you specifically how each relevant paper could help your current work.
 
 Existing paper recommenders model you from your *reading history*. This tool
-models you from your *repositories* — README, recent commits, open issues,
-TODOs, configs, and dependency manifests — so relevance tracks what you are
-building **this week**, not what you liked six months ago. Every
-recommendation comes with a code-aware "how to try it" note and cites the
-profile evidence (pain point, issue, file) that drove it.
+models you from your *repositories* — README, design docs, recent commits,
+open pull requests, open issues, TODOs, configs, and dependency manifests —
+so relevance tracks what you are building **this week**, not what you liked
+six months ago. Every recommendation comes with a code-aware "how to try it"
+note and cites the profile evidence (pain point, issue, file) that drove it.
 
 ## How it works
 
 Each run executes four stages:
 
-1. **Ingest** — pull the day's new submissions from the arXiv API for your
-   categories (`cs.RO`, `cs.LG`, …).
-2. **Model our state** — read your repos (GitHub URLs, public or private, or
+1. **Ingest** — pull new submissions from the arXiv API for your categories
+   (`cs.RO`, `cs.LG`, …), merged with Hugging Face's curated
+   [daily papers](https://huggingface.co/papers) feed (the successor to
+   Papers with Code), deduped by arXiv id. The HF feed also contributes
+   verified code links for papers that ship implementations.
+2. **Model your state** — read your repos (GitHub URLs, public or private, or
    local paths) and distill the signals into a compact **project state
-   profile**: summary, current focus, pain points, stack, search keywords, and
-   cross-domain research hints. The profile is cached and auto-refreshed when
-   older than `profile.max_age_hours`, so it always reflects today's work.
+   profile**: summary, current focus, pain points, stack, search keywords,
+   and cross-domain research hints. The profile is cached and rebuilt when
+   older than `profile.max_age_hours` — or immediately when you change the
+   repo list, so removed repos stop influencing digests at once.
 3. **Filter & rank** — a cheap triage pass (Claude Haiku) scores every new
    paper for *fit to your current problems* (not topical similarity; papers
    from adjacent fields that address a stated pain point score high). The
-   survivors get a deep review (Claude Opus, adaptive thinking) scoring
-   relevance, actionability, and impact-vs-effort.
+   survivors get a deep review (Claude Opus) scoring relevance,
+   actionability, and impact-vs-effort.
 4. **Annotate & deliver** — each keeper gets a note: what it is, why it
-   matters *to your system*, how to try it (which file/module, the minimal
-   experiment, expected effect, rough effort), evidence, and links (abstract,
-   PDF, code when released). Delivered as `digests/YYYY-MM-DD.md`, optionally
-   also to Slack.
+   matters *to your system* (including when it builds on a paper you've
+   already adopted), how to try it — which file/module, the minimal
+   experiment, expected effect, rough effort, and whether it drops cleanly
+   into your stack — plus evidence and links (abstract, PDF, code when it
+   exists). Delivered as `digests/YYYY-MM-DD.md`, and optionally to Slack,
+   email, or Notion.
 
 A day with nothing genuinely relevant produces an honest "nothing cleared the
 bar" digest — no filler.
@@ -40,9 +46,27 @@ On top of the daily loop:
 
 - **Memory** — every scanned paper is remembered; nothing is resurfaced on
   later runs.
-- **Feedback** — `research-digest rate <id> up|down --note "…"` records what
-  you found useful; recent feedback is injected into future triage and
-  analysis prompts to sharpen the filter.
+- **Feedback** — `research-digest rate <id> up|down|adopted --note "…"`
+  records what you found useful; recent feedback sharpens future triage, and
+  papers marked `adopted` (you actually use them in your code) are tracked
+  forever so new work that extends them is called out explicitly.
+
+## No API key needed
+
+The tool talks to Claude through one of two backends (`models.backend`):
+
+- **`claude-code`** — runs headless [Claude Code](https://claude.com/claude-code)
+  calls using the login you already have. Usage counts against your Claude
+  Pro/Max plan's allowance instead of API billing. A typical daily run —
+  one profile build, a dozen Haiku triage calls, a handful of Opus deep
+  reads — fits comfortably in a Max plan's window.
+- **`api`** — the Anthropic SDK with `ANTHROPIC_API_KEY` (token-billed).
+
+The default, **`auto`**, uses an API key if one is exported and otherwise
+falls back to your Claude Code login. When the backend is explicitly
+`claude-code`, API-key env vars are scrubbed from the subprocess so a
+subscription run can never silently bill a key. (The tool always drives the
+official `claude` CLI; it never extracts or replays login tokens.)
 
 ## Quickstart
 
@@ -50,7 +74,8 @@ On top of the daily loop:
 python3.12 -m venv .venv
 .venv/bin/pip install -e .
 
-# Anthropic credentials: export ANTHROPIC_API_KEY=…  (or use `ant auth login`)
+# Credentials: none needed if you're logged in to Claude Code.
+# Otherwise: export ANTHROPIC_API_KEY=…
 # Private repos / higher rate limits (optional): export GITHUB_TOKEN=…
 
 .venv/bin/research-digest init      # writes config.yaml — edit it
@@ -69,8 +94,8 @@ description, repositories, arXiv categories, and filter aggressiveness.
 | `research-digest init` | Create a starter `config.yaml`. |
 | `research-digest profile [--refresh]` | Build (or show the cached) project state profile. |
 | `research-digest run [--dry-run] [--refresh-profile]` | Run the full pipeline and write the digest. |
-| `research-digest rate <arxiv_id> up\|down [--note …]` | Record feedback on a recommendation. |
-| `research-digest history` | List past digests, memory size, recent feedback. |
+| `research-digest rate <arxiv_id> up\|down\|adopted [--note …]` | Record feedback; `adopted` = you actually use it. |
+| `research-digest history` | List past digests, memory size, feedback, adopted papers. |
 | `research-digest schedule` | Print cron / macOS launchd instructions for the daily run. |
 
 Every command accepts `--config path/to/config.yaml` (before or after the
@@ -80,26 +105,58 @@ are rejected with an error naming the key, so typos fail fast.
 ## Repo access & trust
 
 - **Read-only.** The tool reads repos to understand them; it never writes.
-- **Scoped.** Only the repos listed in `config.yaml` are ever accessed; remove
-  one and it disappears from the next profile rebuild.
+- **Scoped.** Only the repos listed in `config.yaml` are ever accessed. To
+  scope a repo to a branch or subdirectory, paste a tree URL:
+  `https://github.com/owner/repo/tree/mybranch/policy` reads only that
+  branch and subtree (issues and PRs stay repo-wide; branch names containing
+  `/` aren't supported in URLs). Removing a repo invalidates the cached
+  profile immediately.
 - **Private repos** use a token from the env var named by `github_token_env`
   (a fine-grained PAT with read-only *Contents* + *Issues* is enough). The
   token never leaves your machine except in requests to `api.github.com`.
-- **Transparent.** Every digest item lists the profile evidence that drove it.
+- **Transparent.** Every digest item lists the profile evidence that drove
+  it, and profiles record exactly which repos (and scopes) they were built
+  from.
+
+## Paper sources
+
+- **arXiv** — the primary feed; categories and lookback are configurable.
+- **Hugging Face daily papers** (`sources.hf_daily_papers`, on by default) —
+  community-curated, adds papers category search can miss plus code links.
+  It's an unofficial API: if it ever fails, the run continues arXiv-only.
+- **Conference proceedings** are deliberately not a source: ~83% of accepted
+  papers at major ML venues appear on arXiv as preprints (usually months
+  earlier), and OpenReview now gates guest API access behind a browser
+  challenge. If you want acceptance signals later, `papers.nips.cc` and
+  ICLR's static JSON are zero-auth options worth wiring in.
+
+## Delivery
+
+The markdown file in `delivery.output_dir` is always written and is the
+source of truth. Optional broadcasts (each independently fail-soft — a
+broken webhook can never eat your digest):
+
+- **Slack** — `slack_webhook_env` names an env var holding a webhook URL.
+- **Email** — stdlib SMTP; see the commented `email:` block in the example
+  config. Credentials come from env vars; leave them out for internal relays.
+- **Notion** — creates a page per digest under `notion.parent_page_id`.
+  Export an internal-integration token (default env var `NOTION_TOKEN`) and
+  share the parent page with the integration.
 
 ## Cost notes
 
 Triage uses `claude-haiku-4-5` in batches of 20 abstracts, so scanning a few
 hundred papers is cheap. Deep review (`claude-opus-4-8`) runs only on triage
-survivors and the profile rebuild runs at most once per `max_age_hours`. A
-typical day is a handful of Opus calls. Models are configurable in
-`config.yaml`.
+survivors, and the profile rebuild runs at most once per `max_age_hours`. On
+the `claude-code` backend this all draws from your subscription allowance; on
+the `api` backend a typical day is a handful of Opus calls.
 
 ## Scheduling
 
 `research-digest schedule` prints a ready-to-paste crontab line and a macOS
-LaunchAgent plist. Point it at the morning hour you want the digest waiting in
-`digests/`.
+LaunchAgent plist. Point it at the morning hour you want the digest waiting
+in `digests/`. Scheduled runs execute as your user, so the `claude-code`
+backend finds the same login your terminal uses.
 
 ## Development
 

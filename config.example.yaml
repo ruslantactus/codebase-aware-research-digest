@@ -27,6 +27,13 @@ arxiv:
   lookback_days: 4
   max_results: 500      # hard cap per run
 
+sources:
+  # Hugging Face daily papers (https://huggingface.co/papers), the community-
+  # curated successor to Papers with Code. Adds papers arXiv category search
+  # can miss, plus code links for papers that ship code. Unofficial API — if
+  # it fails, the run continues on arXiv alone. Set false to disable.
+  hf_daily_papers: true
+
 filter:
   triage_threshold: 6   # 0-10; papers below this never reach deep review
   min_relevance: 6      # deep-review score bars (0-10)
@@ -36,6 +43,10 @@ filter:
 models:
   triage: claude-haiku-4-5     # cheap pre-rank over all new papers
   analysis: claude-opus-4-8    # profile building + deep assessment
+  # How to reach Claude. "auto" (default) uses ANTHROPIC_API_KEY when set,
+  # otherwise your Claude Code login (Pro/Max subscription — no API key
+  # needed, usage counts against your plan). Force with "api"/"claude-code".
+  backend: auto
 
 profile:
   max_age_hours: 24     # rebuild the project profile when older than this
@@ -44,5 +55,25 @@ delivery:
   output_dir: digests
   # Optional: name of an env var holding a Slack incoming-webhook URL.
   slack_webhook_env: null
+  # Optional: email the digest via SMTP. Credentials come from the env vars
+  # named below — secrets never live in this file. Leave username_env and
+  # password_env out for unauthenticated relays (e.g. an internal smarthost).
+  # Port 465 uses implicit TLS; any other port upgrades via STARTTLS unless
+  # starttls is false.
+  # email:
+  #   smtp_host: smtp.example.com
+  #   smtp_port: 587
+  #   starttls: true
+  #   username_env: SMTP_USERNAME
+  #   password_env: SMTP_PASSWORD
+  #   from_addr: digest@example.com
+  #   to: [you@example.com]
+  # Optional: publish each digest as a Notion page under the parent page
+  # below. Export an internal-integration token in the env var named by
+  # token_env (default NOTION_TOKEN), and share the parent page with the
+  # integration — unshared pages are invisible to it and creation fails.
+  # notion:
+  #   token_env: NOTION_TOKEN
+  #   parent_page_id: 00000000-0000-0000-0000-000000000000
 
 state_dir: .digest_state

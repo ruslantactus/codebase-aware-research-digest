@@ -46,6 +46,10 @@ filter:
 models:
   triage: claude-haiku-4-5     # cheap pre-rank over all new papers
   analysis: claude-opus-4-8    # profile building + deep assessment
+  # How to reach Claude. "auto" (default) uses ANTHROPIC_API_KEY when set,
+  # otherwise your Claude Code login (Pro/Max subscription — no API key
+  # needed, usage counts against your plan). Force with "api"/"claude-code".
+  backend: auto
 
 profile:
   max_age_hours: 24     # rebuild the project profile when older than this
