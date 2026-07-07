@@ -117,7 +117,10 @@ browser — no terminal needed after that:
   its live log live at the top of this page; a Stop button cancels an
   in-flight run at the next stage boundary (the stage currently talking to
   the model finishes first — a stopped run writes nothing and marks nothing
-  as seen, so the next run retries everything from scratch).
+  as seen, so the next run retries everything from scratch). Each day also
+  has a "Download report" button: a concise, peer-shareable summary of that
+  day's recommendations (what's new, why it matters, clickable links) —
+  delivered as a PDF when Chrome is installed, otherwise as printable HTML.
 - **Projects** — the project name (top-left) is a dropdown: switch between
   projects or create a new one (name, repos, categories) without touching
   the terminal; each project keeps its own profile, memory, and timeline.

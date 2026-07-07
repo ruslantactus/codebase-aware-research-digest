@@ -25,7 +25,13 @@ import markdown as markdown_lib
 import requests
 import yaml
 from fastapi import FastAPI
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    Response,
+)
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -35,6 +41,7 @@ from .llm import digest_home
 from .memory import Memory
 from .pipeline import RunCancelled, run_pipeline
 from .profiler import get_profile, is_fresh, load_cached_profile
+from .report import html_to_pdf, render_report_html
 from .repo_reader import read_repos
 from .templates import CONFIG_TEMPLATE
 
@@ -547,6 +554,39 @@ def create_app(config_path: Path, start_scheduler: bool = True) -> FastAPI:
             "html": markdown_lib.markdown(md_path.read_text(encoding="utf-8")),
             "digest": _read_digest_json(md_path.with_suffix(".json")),
         }
+
+    @app.get("/api/report/{date}")
+    def api_report(date: str, project: Optional[str] = None, format: Optional[str] = None):
+        """Peer-shareable report of one day's merged recommendations. PDF when
+        Chrome can render it (attachment); plain HTML otherwise or with
+        ?format=html."""
+        config = _config(project)
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+            return JSONResponse(status_code=404, content={"error": "unknown report"})
+        day = next((d for d in _timeline_days(config) if d["date"] == date), None)
+        if day is None or not day.get("items"):
+            return JSONResponse(
+                status_code=404,
+                content={"error": "no structured digest for this date"},
+            )
+        html_text = render_report_html(day, config.project.name)
+        if format != "html":
+            pdf = html_to_pdf(html_text)
+            if pdf is not None:
+                return Response(
+                    content=pdf,
+                    media_type="application/pdf",
+                    headers={
+                        "Content-Disposition":
+                            f'attachment; filename="digest-report-{date}.pdf"'
+                    },
+                )
+        return HTMLResponse(
+            content=html_text,
+            headers={
+                "Content-Disposition": f'inline; filename="digest-report-{date}.html"'
+            },
+        )
 
     @app.get("/api/profile")
     def api_profile(project: Optional[str] = None):

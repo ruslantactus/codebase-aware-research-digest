@@ -930,6 +930,18 @@ function dayGroup(day) {
   const items = Array.isArray(day.items) ? day.items : [];
   const legacy = typeof day.legacy_html === 'string' && day.legacy_html.trim() ? day.legacy_html : null;
   if (items.length > 0) {
+    // Right-aligned action row at the top of the cards column — level with
+    // the day label in the left rail. Structured days only: the report is
+    // built from the digest JSON, which legacy markdown-only days lack.
+    if (date) {
+      const reportLink = el('a', {
+        class: 'btn btn-ghost btn-small day-report',
+        href: scopedPath('/api/report/' + encodeURIComponent(date)),
+        download: '',
+        title: 'Download a concise, shareable report of this day (PDF)',
+      }, 'Download report');
+      cards.append(el('div', { class: 'day-actions' }, reportLink));
+    }
     for (const item of items) cards.append(paperCard(item)); // in-day order preserved
   } else if (legacy) {
     const article = el('article', { class: 'card legacy-article' });

@@ -4,11 +4,13 @@ import threading
 import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
 import research_digest.webapp as webapp
+from research_digest import report
 from research_digest import llm
 from research_digest.config import load_config
 from research_digest.deliver import deliver
@@ -780,6 +782,117 @@ def test_status_schedule_reports_daily_at_and_ran_today(config_path):
     out.mkdir(parents=True)
     (out / f"{date.today().isoformat()}.md").write_text("# d\n", encoding="utf-8")
     assert client.get("/api/status").json()["schedule"]["ran_today"] is True
+
+
+# --- per-day report --------------------------------------------------------------
+
+
+def _report_item(make_paper):
+    return DigestItem(
+        paper=make_paper(arxiv_id="2507.00042", title="Consistency Policies"),
+        assessment=PaperAssessment(
+            include=True, relevance=9, actionability=8, impact_vs_effort=7,
+            whats_new="One-step [[action decoding]] replaces 30-step sampling.",
+            what_it_is="Distills the diffusion sampler.",
+            why_it_matters="- Targets the slow sampling loop.\n- More detail here.",
+            how_to_try="h",
+            code_url="https://github.com/x/y",
+        ),
+    )
+
+
+def _write_report_day(config_path, make_paper):
+    cfg = load_config(config_path)
+    d = _digest([_report_item(make_paper)])  # run_date 2026-07-05
+    deliver(render_digest(d), d, cfg)
+
+
+def test_report_html_when_pdf_unavailable(client, config_path, make_paper, monkeypatch):
+    _write_report_day(config_path, make_paper)
+    monkeypatch.setattr(webapp, "html_to_pdf", lambda html: None)
+    resp = client.get("/api/report/2026-07-05")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/html")
+    text = resp.text
+    assert "Consistency Policies" in text
+    assert "What’s new:" in text
+    # jargon markers stripped, full sentence kept
+    assert "One-step action decoding replaces 30-step sampling." in text
+    assert "Distills the diffusion sampler." in text
+    assert "Why it matters:" in text
+    assert "Targets the slow sampling loop." in text
+    assert "More detail here" not in text  # first bullet only — stays concise
+    assert "published 2026-07-04" in text
+    assert "arXiv:2507.00042" in text
+    assert "https://github.com/x/y" in text
+    assert "webproj" in text  # project name in the header
+
+
+def test_report_pdf_attachment_when_renderer_available(
+    client, config_path, make_paper, monkeypatch
+):
+    _write_report_day(config_path, make_paper)
+    monkeypatch.setattr(webapp, "html_to_pdf", lambda html: b"%PDF-1.4 fake")
+    resp = client.get("/api/report/2026-07-05")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "application/pdf"
+    assert resp.headers["content-disposition"] == (
+        'attachment; filename="digest-report-2026-07-05.pdf"'
+    )
+    assert resp.content == b"%PDF-1.4 fake"
+    # ?format=html bypasses the PDF renderer entirely
+    resp = client.get("/api/report/2026-07-05?format=html")
+    assert resp.headers["content-type"].startswith("text/html")
+    assert "Consistency Policies" in resp.text
+
+
+def test_report_404s(client, config_path):
+    assert client.get("/api/report/2099-01-01").status_code == 404  # no digest
+    assert client.get("/api/report/not-a-date").status_code == 404  # bad format
+    assert client.get("/api/report/2026-07-05?project=nope").status_code == 404
+    # a legacy markdown-only day has no structured items to report on
+    out = Path(load_config(config_path).delivery.output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "2026-07-01.md").write_text("# old digest\n", encoding="utf-8")
+    assert client.get("/api/report/2026-07-01").status_code == 404
+
+
+def test_html_to_pdf_uses_headless_chrome(monkeypatch):
+    monkeypatch.setattr(report, "find_chrome", lambda: "/fake/chrome")
+    calls = {}
+
+    def fake_run(cmd, **kwargs):
+        calls["cmd"] = cmd
+        calls["timeout"] = kwargs.get("timeout")
+        out = next(a for a in cmd if a.startswith("--print-to-pdf=")).split("=", 1)[1]
+        Path(out).write_bytes(b"%PDF-fake")
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(report.subprocess, "run", fake_run)
+    assert report.html_to_pdf("<html></html>") == b"%PDF-fake"
+    assert calls["cmd"][0] == "/fake/chrome"
+    assert "--headless" in calls["cmd"]
+    assert calls["timeout"] == report.PDF_TIMEOUT
+
+
+def test_html_to_pdf_without_chrome_returns_none(monkeypatch):
+    monkeypatch.setattr(report, "find_chrome", lambda: None)
+    monkeypatch.setattr(
+        report.subprocess, "run",
+        lambda *a, **k: pytest.fail("no subprocess without a chrome binary"),
+    )
+    assert report.html_to_pdf("<html></html>") is None
+
+
+def test_html_to_pdf_render_failure_is_nonfatal(monkeypatch, caplog):
+    monkeypatch.setattr(report, "find_chrome", lambda: "/fake/chrome")
+    monkeypatch.setattr(
+        report.subprocess, "run",
+        lambda *a, **k: SimpleNamespace(returncode=1, stdout=b"", stderr=b"boom"),
+    )
+    with caplog.at_level(logging.WARNING):
+        assert report.html_to_pdf("<html></html>") is None
+    assert "serving HTML instead" in caplog.text
 
 
 # --- consent ------------------------------------------------------------------

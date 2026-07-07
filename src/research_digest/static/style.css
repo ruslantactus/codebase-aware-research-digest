@@ -608,6 +608,10 @@ a { color: var(--accent-strong); }
 
 .day-cards { min-width: 0; display: flex; flex-direction: column; gap: 14px; }
 
+/* per-day actions — right-aligned, level with the day label in the rail */
+.day-actions { display: flex; justify-content: flex-end; margin-bottom: -2px; }
+.day-report { text-decoration: none; }
+
 /* zero-kept day: slim muted row */
 .day-empty {
   border: 1px dashed var(--border);
