@@ -832,6 +832,18 @@ def create_app(config_path: Path, start_scheduler: bool = True) -> FastAPI:
 
     # -- static frontend ----------------------------------------------------
 
+    @app.middleware("http")
+    async def _revalidate_frontend(request, call_next):
+        """Cache-Control: no-cache on the frontend files. Without it, browsers
+        heuristically cache app.js/style.css and a plain refresh can keep
+        showing stale UI after an update; no-cache keeps the ETag/304 fast
+        path but forces revalidation on every load."""
+        response = await call_next(request)
+        path = request.url.path
+        if path == "/" or path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
     @app.get("/", include_in_schema=False)
     def index():
         index_html = STATIC_DIR / "index.html"

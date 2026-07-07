@@ -430,6 +430,16 @@ def test_root_serves_placeholder_when_frontend_missing(client, monkeypatch, tmp_
     assert "not built yet" in resp.text
 
 
+def test_frontend_responses_demand_revalidation(client):
+    # Stale-JS refreshes: the frontend must always revalidate (ETag/304 still
+    # apply), while API responses are left alone.
+    assert client.get("/").headers.get("cache-control") == "no-cache"
+    resp = client.get("/static/app.js")
+    if resp.status_code == 200:  # the built frontend ships in the repo
+        assert resp.headers.get("cache-control") == "no-cache"
+    assert "cache-control" not in {k.lower() for k in client.get("/api/status").headers}
+
+
 # --- projects registry ----------------------------------------------------------
 
 
