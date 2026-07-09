@@ -18,7 +18,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 import anthropic
 import markdown as markdown_lib
@@ -276,16 +276,23 @@ def _ran_today(config: Config, today) -> bool:
     return any(p.stem.startswith(prefix) for p in out.glob("*.md"))
 
 
+_WEEKDAYS = [
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"
+]
+
+
 class DailyScheduler:
-    """Runs the launch project's digest once a day at schedule.daily_at.
+    """Runs the launch project's digest at schedule.daily_at — every day, or
+    once a week on schedule.weekday when schedule.frequency is "weekly".
 
     A daemon thread re-evaluates roughly every minute, but the decision lives
     in tick() so tests drive it directly with an injected clock and trigger.
     Catch-up is deliberate: any tick at-or-after today's daily_at fires when
     today has no digest yet, so a server started at 09:00 with daily_at 07:30
-    runs immediately. "Ran today" is derived from the digest files on disk
-    (restart-proof), plus an in-memory mark after a fire so an in-flight run
-    that hasn't written its file yet is not re-triggered.
+    runs immediately (weekly schedules only catch up on their weekday).
+    "Ran today" is derived from the digest files on disk (restart-proof), plus
+    an in-memory mark after a fire so an in-flight run that hasn't written its
+    file yet is not re-triggered.
     """
 
     def __init__(self, config_path: Path, trigger) -> None:
@@ -301,6 +308,11 @@ class DailyScheduler:
         config = load_config(self.config_path)
         daily_at = config.schedule.daily_at
         if not daily_at:
+            return False
+        if (
+            config.schedule.frequency == "weekly"
+            and _WEEKDAYS[now.weekday()] != config.schedule.weekday
+        ):
             return False
         hour, minute = (int(part) for part in daily_at.split(":"))
         if now < now.replace(hour=hour, minute=minute, second=0, microsecond=0):
@@ -350,7 +362,7 @@ class RunRequest(BaseModel):
 
 class RateRequest(BaseModel):
     arxiv_id: str
-    verdict: Literal["up", "down", "adopted"]
+    verdict: Literal["up", "down", "adopted", "clear"]  # clear = undo the rating
     note: Optional[str] = None
 
 
@@ -358,11 +370,103 @@ class ConfigBody(BaseModel):
     yaml: str
 
 
+class ConfigValuesBody(BaseModel):
+    values: dict[str, Any]
+
+
 class ProjectCreateRequest(BaseModel):
     name: str
     description: str = ""
     repos: list[str] = Field(default_factory=list)  # empty = seed-only mode, valid
     categories: list[str] = Field(default_factory=list)
+
+
+class ProjectRenameRequest(BaseModel):
+    name: str
+
+
+def _set_yaml_scalar(text: str, section: str, key: str, rendered: str) -> str:
+    """Rewrite one `section.key` scalar textually so the config's comments and
+    formatting survive (a yaml round-trip would drop them). The caller must
+    re-validate the result through load_config before anything lands on disk."""
+    lines = text.splitlines()
+    out: list[str] = []
+    i, done = 0, False
+    while i < len(lines):
+        line = lines[i]
+        out.append(line)
+        if not done and re.match(rf"^{re.escape(section)}\s*:\s*(#.*)?$", line):
+            # Scan the block (indented or blank lines) for the key's line.
+            j = i + 1
+            key_idx = None
+            while j < len(lines) and (not lines[j].strip() or lines[j][:1] in " \t"):
+                if key_idx is None and re.match(rf"^\s+{re.escape(key)}\s*:", lines[j]):
+                    key_idx = j
+                j += 1
+            if key_idx is not None:
+                indent = re.match(r"^(\s+)", lines[key_idx]).group(1)
+                for k in range(i + 1, j):
+                    out.append(f"{indent}{key}: {rendered}" if k == key_idx else lines[k])
+            else:
+                out.append(f"  {key}: {rendered}")
+                out.extend(lines[i + 1 : j])
+            i, done = j, True
+            continue
+        i += 1
+    if not done:  # section absent — the value was a pure default until now
+        out = [f"{section}:", f"  {key}: {rendered}", ""] + lines
+    return "\n".join(out) + ("\n" if text.endswith("\n") or not text else "")
+
+
+# Settings the UI's Tuning panel may write, with server-side validation.
+_TUNABLES: dict[str, dict] = {
+    "arxiv.lookback_days": {"kind": "int", "min": 1, "max": 30},
+    "arxiv.max_results": {"kind": "int", "min": 50, "max": 2000},
+    "sources.hf_daily_papers": {"kind": "bool"},
+    "filter.triage_threshold": {"kind": "int", "min": 0, "max": 10},
+    "filter.min_relevance": {"kind": "int", "min": 0, "max": 10},
+    "filter.min_actionability": {"kind": "int", "min": 0, "max": 10},
+    "filter.max_items": {"kind": "int", "min": 1, "max": 20},
+    "models.backend": {"kind": "enum", "choices": ["auto", "api", "claude-code"]},
+    "profile.max_age_hours": {"kind": "int", "min": 1, "max": 168},
+    "profile.pull_repos": {"kind": "bool"},
+    "schedule.daily_at": {"kind": "time"},  # "HH:MM"; null/"" disables
+    "schedule.frequency": {"kind": "enum", "choices": ["daily", "weekly"]},
+    "schedule.weekday": {
+        "kind": "enum",
+        "choices": [
+            "monday", "tuesday", "wednesday", "thursday", "friday",
+            "saturday", "sunday",
+        ],
+    },
+}
+
+
+def _render_tunable(dotted: str, value) -> str:
+    """Validate one tunable and return its YAML scalar text; ValueError with a
+    human message otherwise."""
+    spec = _TUNABLES[dotted]
+    kind = spec["kind"]
+    if kind == "int":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("must be a whole number")
+        if not spec["min"] <= value <= spec["max"]:
+            raise ValueError(f"must be between {spec['min']} and {spec['max']}")
+        return str(value)
+    if kind == "bool":
+        if not isinstance(value, bool):
+            raise ValueError("must be true or false")
+        return "true" if value else "false"
+    if kind == "enum":
+        if value not in spec["choices"]:
+            raise ValueError("must be one of: " + ", ".join(spec["choices"]))
+        return json.dumps(value)
+    # time
+    if value in (None, ""):
+        return "null"
+    if not isinstance(value, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value):
+        raise ValueError('must be a 24-hour "HH:MM" time')
+    return json.dumps(value)
 
 
 # --- digest file listing --------------------------------------------------------
@@ -478,15 +582,46 @@ def create_app(config_path: Path, start_scheduler: bool = True) -> FastAPI:
     config_path = Path(config_path)
     app = FastAPI(title="research-digest", docs_url=None, redoc_url=None)
 
-    # Make sure the launch project is registered. When its name is already
-    # registered pointing at a different path, the registry is left alone and
-    # the launch entry is authoritative for that name at runtime.
+    # Make sure the launch project is registered — reconciled by *path*, not
+    # just name. Renaming a project by editing its yaml while the server was
+    # down used to append a doppelgänger entry for the same config file; here
+    # the existing entry is renamed instead, and duplicates collapse.
     launch_config = load_config(config_path)
     launch_name = launch_config.project.name
+    launch_resolved = config_path.expanduser().resolve()
+
+    def _entry_resolved(entry: dict) -> Path:
+        raw = Path(str(entry.get("config_path", ""))).expanduser()
+        try:
+            return raw.resolve()
+        except OSError:
+            return raw
+
     registry = _read_registry()
-    if not any(entry.get("name") == launch_name for entry in registry):
-        registry.append({"name": launch_name, "config_path": str(config_path)})
-        _write_registry(registry)
+    reconciled: list[dict] = []
+    seen_paths: set = set()
+    found_launch = False
+    for entry in registry:
+        resolved = _entry_resolved(entry)
+        if resolved == launch_resolved:
+            if found_launch:
+                continue  # a duplicate entry for the launch config
+            found_launch = True
+            entry = {"name": launch_name, "config_path": str(launch_resolved)}
+        elif resolved in seen_paths:
+            continue  # a duplicate entry for some other config
+        seen_paths.add(resolved)
+        reconciled.append(entry)
+    # Register the launch config — unless its name already belongs to another
+    # path, in which case the registry is left alone and the launch entry is
+    # simply authoritative for that name at runtime (_resolve_config_path
+    # checks the launch name first).
+    if not found_launch and not any(
+        entry.get("name") == launch_name for entry in reconciled
+    ):
+        reconciled.append({"name": launch_name, "config_path": str(launch_resolved)})
+    if reconciled != registry:
+        _write_registry(reconciled)
 
     @app.exception_handler(UnknownProjectError)
     def _unknown_project_handler(request, exc):
@@ -511,6 +646,8 @@ def create_app(config_path: Path, start_scheduler: bool = True) -> FastAPI:
         config = load_config(config_path)
         return {
             "daily_at": config.schedule.daily_at,
+            "frequency": config.schedule.frequency,
+            "weekday": config.schedule.weekday,
             "ran_today": _ran_today(config, datetime.now().date()),
         }
 
@@ -531,6 +668,7 @@ def create_app(config_path: Path, start_scheduler: bool = True) -> FastAPI:
                 and is_fresh(profile, config.profile.max_age_hours, config.repos)
             ),
             "schedule": _schedule_status(),
+            "repos": list(config.repos),
         }
 
     @app.get("/api/digests")
@@ -657,6 +795,64 @@ def create_app(config_path: Path, start_scheduler: bool = True) -> FastAPI:
         registry.append({"name": name, "config_path": str(config_file)})
         _write_registry(registry)
         return {"ok": True, "name": name}
+
+    @app.post("/api/project/rename")
+    def api_project_rename(body: ProjectRenameRequest, project: Optional[str] = None):
+        """Rename the resolved project: rewrites project.name in its config
+        (comments preserved), updates the registry, and — when the launch
+        project is renamed — the in-memory launch name, so ?project= keeps
+        resolving without a server restart."""
+        nonlocal launch_name
+
+        def bad(message: str):
+            return JSONResponse(status_code=400, content={"error": message})
+
+        target = _resolve_config_path(project)
+        old_name = load_config(target).project.name
+        new_name = body.name.strip()
+        if not new_name:
+            return bad("project name is empty")
+        if "/" in new_name or "\\" in new_name:
+            return bad("project name may not contain path separators")
+        if new_name == old_name:
+            return {"ok": True, "name": new_name}
+        taken = {e.get("name") for e in _read_registry()} | {launch_name}
+        if new_name in taken - {old_name}:
+            return bad(f"project '{new_name}' is already registered")
+
+        # Textual rewrite, then verify through the real loader via a temp file
+        # in the same directory; os.replace makes the save atomic.
+        new_text = _set_yaml_scalar(
+            target.read_text(encoding="utf-8"), "project", "name", json.dumps(new_name)
+        )
+        tmp_dir = tempfile.mkdtemp(dir=target.parent, prefix=".rename-check-")
+        tmp = Path(tmp_dir) / target.name
+        try:
+            tmp.write_text(new_text, encoding="utf-8")
+            try:
+                if load_config(tmp).project.name != new_name:
+                    raise ConfigError("name did not take")
+            except ConfigError:
+                return bad(
+                    "could not rewrite this config automatically — rename it "
+                    "in Settings by editing project.name"
+                )
+            os.replace(tmp, target)
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+                os.rmdir(tmp_dir)
+            except OSError:
+                pass
+
+        registry = _read_registry()
+        for entry in registry:
+            if entry.get("name") == old_name:
+                entry["name"] = new_name
+        _write_registry(registry)
+        if old_name == launch_name:
+            launch_name = new_name
+        return {"ok": True, "name": new_name}
 
     # -- consent and usage (account-wide, not project-scoped) ----------------
 
@@ -798,6 +994,10 @@ def create_app(config_path: Path, start_scheduler: bool = True) -> FastAPI:
     @app.post("/api/rate")
     def api_rate(body: RateRequest, project: Optional[str] = None):
         memory = Memory.load(_config(project).state_dir)
+        if body.verdict == "clear":
+            removed = memory.remove_ratings(body.arxiv_id)
+            memory.save()
+            return {"ok": True, "removed": removed}
         memory.add_rating(body.arxiv_id, body.verdict, note=body.note or "")
         memory.save()
         return {"ok": True}
@@ -806,8 +1006,69 @@ def create_app(config_path: Path, start_scheduler: bool = True) -> FastAPI:
     def api_config(project: Optional[str] = None):
         return {"yaml": _resolve_config_path(project).read_text(encoding="utf-8")}
 
+    @app.get("/api/config/values")
+    def api_config_values(project: Optional[str] = None):
+        """Current values of the Tuning panel's settings."""
+        config = _config(project)
+        return {
+            "values": {
+                "arxiv.lookback_days": config.arxiv.lookback_days,
+                "arxiv.max_results": config.arxiv.max_results,
+                "sources.hf_daily_papers": config.sources.hf_daily_papers,
+                "filter.triage_threshold": config.filter.triage_threshold,
+                "filter.min_relevance": config.filter.min_relevance,
+                "filter.min_actionability": config.filter.min_actionability,
+                "filter.max_items": config.filter.max_items,
+                "models.backend": config.models.backend,
+                "profile.max_age_hours": config.profile.max_age_hours,
+                "profile.pull_repos": config.profile.pull_repos,
+                "schedule.daily_at": config.schedule.daily_at,
+                "schedule.frequency": config.schedule.frequency,
+                "schedule.weekday": config.schedule.weekday,
+            }
+        }
+
+    @app.patch("/api/config/values")
+    def api_config_values_patch(body: ConfigValuesBody, project: Optional[str] = None):
+        """Apply Tuning-panel changes as targeted textual edits — comments and
+        formatting in config.yaml survive; unknown keys and bad values 400."""
+        target = _resolve_config_path(project)
+        text = target.read_text(encoding="utf-8")
+        for dotted, value in body.values.items():
+            if dotted not in _TUNABLES:
+                return JSONResponse(
+                    status_code=400, content={"error": f"unknown setting '{dotted}'"}
+                )
+            try:
+                rendered = _render_tunable(dotted, value)
+            except ValueError as exc:
+                return JSONResponse(
+                    status_code=400, content={"error": f"{dotted}: {exc}"}
+                )
+            section, key = dotted.split(".", 1)
+            text = _set_yaml_scalar(text, section, key, rendered)
+        # Same validate-then-atomically-replace dance as PUT /api/config.
+        tmp_dir = tempfile.mkdtemp(dir=target.parent, prefix=".tune-check-")
+        tmp = Path(tmp_dir) / target.name
+        try:
+            tmp.write_text(text, encoding="utf-8")
+            try:
+                load_config(tmp)
+            except ConfigError as exc:
+                message = " ".join(str(exc).split()).replace(str(tmp), target.name)
+                return JSONResponse(status_code=400, content={"error": message})
+            os.replace(tmp, target)
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+                os.rmdir(tmp_dir)
+            except OSError:
+                pass
+        return {"ok": True}
+
     @app.put("/api/config")
     def api_config_put(body: ConfigBody, project: Optional[str] = None):
+        nonlocal launch_name
         target = _resolve_config_path(project)
         # Validate through the exact yaml+Config path load_config uses, via a
         # temp file in the same directory; on success the temp file itself is
@@ -828,6 +1089,21 @@ def create_app(config_path: Path, start_scheduler: bool = True) -> FastAPI:
                 os.rmdir(tmp_dir)
             except OSError:
                 pass
+        # A raw-yaml edit may have renamed the project — keep the registry and
+        # the live launch name in sync, or the dropdown splits into two
+        # "projects" for the same config.
+        new_name = load_config(target).project.name
+        target_resolved = target.expanduser().resolve()
+        registry = _read_registry()
+        renamed = False
+        for entry in registry:
+            if _entry_resolved(entry) == target_resolved and entry.get("name") != new_name:
+                entry["name"] = new_name
+                renamed = True
+        if renamed:
+            _write_registry(registry)
+        if target == config_path:
+            launch_name = new_name
         return {"ok": True}
 
     # -- static frontend ----------------------------------------------------

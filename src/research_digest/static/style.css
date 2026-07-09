@@ -158,6 +158,134 @@ a { color: var(--accent-strong); }
 
 .brand-btn:hover { background: var(--surface-2); }
 
+/* pencil next to the brand: rename the active project in place */
+.brand-edit {
+  align-self: center;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+  padding: 5px 7px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.brand-rename { align-self: center; }
+.brand-edit:hover { color: var(--text); background: var(--surface-2); }
+.brand-edit:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+.brand-rename input {
+  font: inherit;
+  font-weight: 700;
+  font-size: 15px;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--accent);
+  border-radius: 9px;
+  padding: 7px 10px;
+  min-width: 220px;
+}
+.brand-rename input:focus { outline: 2px solid var(--accent-tint); }
+
+/* the project's repos: a full-width horizontal strip right below the header */
+.repo-strip {
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+.repo-strip-inner {
+  max-width: 1100px;
+  margin: 0 auto;
+  padding: 7px 24px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+.repo-strip-label {
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.repo-strip-list {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+}
+.repo-chip {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-2);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 3px 10px;
+  white-space: nowrap;
+}
+
+/* ---------- category picker (new-project modal) ---------- */
+
+.cats-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin: 4px 0 12px;
+}
+.cat-chip {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  cursor: pointer;
+  font-size: 13px;
+}
+.cat-chip:hover { background: var(--surface-2); }
+.cat-chip:has(input:checked) { border-color: var(--accent); background: var(--accent-tint); }
+.cat-chip input { accent-color: var(--accent); margin: 0; flex: none; }
+.cat-label { flex: 1; min-width: 0; }
+.cat-code { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+
+/* ---------- tuning panel (settings) ---------- */
+
+.tuning-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(225px, 1fr));
+  gap: 13px 24px;
+  margin-top: 6px;
+}
+.tune-row { display: flex; flex-direction: column; gap: 5px; font-size: 13px; }
+.tune-row > label { color: var(--text-2); font-weight: 550; }
+.tune-inline { display: flex; align-items: center; gap: 9px; }
+.tune-inline input[type="range"] { flex: 1; accent-color: var(--accent); margin: 0; }
+.tune-val {
+  min-width: 2ch;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  font-weight: 650;
+}
+.tune-num {
+  font: inherit;
+  font-size: 13px;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 9px;
+  max-width: 160px;
+}
+.tune-toggle { flex-direction: row; align-items: center; gap: 8px; cursor: pointer; }
+.tune-toggle input { accent-color: var(--accent); width: 15px; height: 15px; margin: 0; flex: none; }
+.tune-toggle span { color: var(--text-2); font-weight: 550; }
+
+.settings-summary { cursor: pointer; font-weight: 650; font-size: 15px; }
+.settings-summary:hover { color: var(--accent-strong); }
+details.settings-card > p { margin-top: 10px; }
+
 .brand-mark {
   flex: none;
   width: 22px;

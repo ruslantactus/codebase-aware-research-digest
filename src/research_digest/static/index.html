@@ -24,6 +24,10 @@
           </span>
           <span class="brand-caret" aria-hidden="true"></span>
         </button>
+        <button type="button" id="project-rename-btn" class="brand-edit" title="Rename project" aria-label="Rename project">✎</button>
+        <form id="project-rename-form" class="brand-rename" hidden>
+          <input id="project-rename-input" type="text" maxlength="120" autocomplete="off" spellcheck="false" aria-label="Project name">
+        </form>
         <div id="project-menu" class="project-menu" role="menu" aria-label="Projects" hidden></div>
       </div>
 
@@ -41,6 +45,13 @@
       </div>
     </div>
   </header>
+
+  <div id="repo-strip" class="repo-strip" hidden>
+    <div class="repo-strip-inner" aria-label="Repositories in this project">
+      <span class="repo-strip-label">Repos</span>
+      <div id="topbar-repos" class="repo-strip-list"></div>
+    </div>
+  </div>
 
   <main class="container">
 
@@ -95,15 +106,25 @@
         <h1 class="view-title">Settings</h1>
       </div>
 
-      <div class="card settings-card">
-        <h2>Configuration</h2>
-        <p class="muted">Raw <code>config.yaml</code> — repos to read, arXiv categories, thresholds, delivery.</p>
+      <div class="card tuning-card">
+        <h2>Tuning</h2>
+        <p class="muted">The day-to-day knobs — saved straight into <code>config.yaml</code>.</p>
+        <div id="tuning-grid" class="tuning-grid"><p class="muted">Loading…</p></div>
+        <div class="settings-actions">
+          <button type="button" id="tuning-save" class="btn btn-primary">Save tuning</button>
+          <span id="tuning-error" class="inline-error" role="alert" hidden></span>
+        </div>
+      </div>
+
+      <details class="card settings-card">
+        <summary class="settings-summary">Advanced: edit raw config.yaml</summary>
+        <p class="muted">Everything else — repos, categories, delivery channels, model ids.</p>
         <textarea id="config-yaml" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Configuration YAML"></textarea>
         <div class="settings-actions">
           <button type="button" id="config-save" class="btn btn-primary">Save</button>
           <span id="config-error" class="inline-error" role="alert" hidden></span>
         </div>
-      </div>
+      </details>
 
       <div class="card usage-card">
         <h2>Claude usage (this tool)</h2>
@@ -132,14 +153,14 @@
         <label class="field-label" for="np-name">Name</label>
         <input id="np-name" type="text" maxlength="120" autocomplete="off" spellcheck="false">
 
-        <label class="field-label" for="np-desc">Description</label>
-        <textarea id="np-desc" rows="3" placeholder="What is this project about?"></textarea>
-
-        <label class="field-label" for="np-repos">Repos <span class="field-hint">one per line</span></label>
+        <label class="field-label" for="np-repos">Repos <span class="field-hint">one per line — the project profile is built from these</span></label>
         <textarea id="np-repos" rows="3" spellcheck="false" placeholder="~/code/my-repo&#10;github.com/me/other-repo"></textarea>
 
-        <label class="field-label" for="np-cats">arXiv categories <span class="field-hint">comma-separated</span></label>
-        <input id="np-cats" type="text" value="cs.LG" spellcheck="false" autocomplete="off">
+        <label class="field-label">Research areas to scan <span class="field-hint">pick any that apply</span></label>
+        <div id="np-cats-grid" class="cats-grid"></div>
+
+        <label class="field-label" for="np-cats-other">Other arXiv categories <span class="field-hint">optional, comma-separated codes</span></label>
+        <input id="np-cats-other" type="text" spellcheck="false" autocomplete="off" placeholder="q-bio.NC, cond-mat.soft">
 
         <p id="np-error" class="inline-error" role="alert" hidden></p>
 

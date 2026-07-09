@@ -26,16 +26,36 @@ technique that plausibly solves a stated pain point or component need.
 - 0-3: unrelated, purely theoretical for this team, or generic surveys/benchmarks.
 
 Cross-domain papers that plausibly solve a stated pain point or component need deserve HIGH scores \
-even when they come from a different field than the team's. Return a result for every paper, using \
-its exact arxiv_id."""
+even when they come from a different field than the team's.
+
+Reliability and adoptability gate the score: this team will spend real engineering time on what \
+you pass through, and they can only spend it on things they can actually reproduce.
+- Reproducibility first. Favor papers whose abstracts describe the method concretely enough to \
+reimplement: clear steps, ablations, comparisons against strong baselines, standard benchmarks or \
+real systems. Released code or other open-source artifacts are a major plus.
+- Affordability matters. The team must be able to try the idea at realistic cost. A cheap trick \
+that measurably improves an established method — say, a data-augmentation or training recipe that \
+makes an older policy architecture like ACT more accurate, or an inference-time trick for an \
+existing VLA model — deserves a HIGH score, because it can be tested right away. Results that \
+only exist at massive scale (giant proprietary models, robot fleets, industrial compute budgets) \
+score LOW no matter how impressive: the team cannot realistically try them.
+- See past the headline. Judge the honest, demonstrated capability, not the hype. Be skeptical of \
+sweeping claims with no reported evaluation. Author and institution track record you recognize \
+adds confidence, but strong evidence from unknown authors beats weak evidence from famous ones — \
+never score on affiliation alone. A paper whose claims cannot be substantiated from its abstract \
+should score no higher than 5 regardless of topical fit.
+
+Return a result for every paper, using its exact arxiv_id."""
 
 
 def _papers_block(papers: list[Paper]) -> str:
     blocks = []
     for i, p in enumerate(papers, 1):
+        authors = ", ".join(p.authors[:6]) + (" et al." if len(p.authors) > 6 else "")
         blocks.append(
             f"{i}. arxiv_id: {p.arxiv_id}\n"
             f"   Title: {p.title}\n"
+            f"   Authors: {authors}\n"
             f"   Categories: {', '.join(p.categories)}\n"
             f"   Abstract: {p.abstract[:1200]}"
         )

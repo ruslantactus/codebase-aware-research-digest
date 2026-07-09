@@ -32,6 +32,7 @@ STATIC = Path(research_digest.__file__).parent / "static"
 ENDPOINTS = [
     "/api/status", "/api/timeline", "/api/profile", "/api/memory",
     "/api/projects", "/api/consent", "/api/usage", "/api/run/log", "/api/config",
+    "/api/config/values",
 ]
 
 

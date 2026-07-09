@@ -93,6 +93,31 @@ def test_triage_prompt_carries_components_and_next_steps(fake_backend_factory, m
     assert "Mission: Assembly-line manipulation with VLA policies." in user
 
 
+def test_triage_weighs_reliability_and_sees_authors(fake_backend_factory, make_paper):
+    backend = fake_backend_factory([TriageBatch(results=[])])
+    many_authors = [f"Author {i}" for i in range(9)]
+    triage_papers(
+        backend, model="m", profile=PROFILE,
+        papers=[make_paper(authors=many_authors)], threshold=6,
+    )
+    system = backend.calls[0]["system"]
+    # reproducibility: concrete steps and open source weigh in
+    assert "Reliability and adoptability gate the score" in system
+    assert "concretely enough to reimplement" in system
+    assert "Released code or other open-source artifacts are a major plus" in system
+    # affordability: cheap tricks on established methods win, mega-scale loses
+    assert "older policy architecture like ACT" in system
+    assert "can be tested right away" in system
+    assert "cannot realistically try them" in system
+    # anti-hype: honest capability over headlines, affiliation never decisive
+    assert "not the hype" in system
+    assert "never score on affiliation alone" in system
+    assert "score no higher than 5" in system
+    # authors are shown (capped) so track record can inform the judgment
+    user = backend.calls[0]["user"]
+    assert "Authors: Author 0, Author 1, Author 2, Author 3, Author 4, Author 5 et al." in user
+
+
 def test_triage_chunks_large_batches(fake_backend_factory, make_paper):
     papers = [make_paper(f"2507.{i:05d}") for i in range(CHUNK_SIZE + 5)]
     batches = [TriageBatch(results=[]), TriageBatch(results=[])]

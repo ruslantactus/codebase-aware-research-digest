@@ -472,6 +472,13 @@ function saveRating(arxivId, entry) {
   } catch (err) { /* private mode etc. — in-memory state still works */ }
 }
 
+function clearRating(arxivId) {
+  delete state.ratings[arxivId];
+  try {
+    localStorage.setItem('rd-ratings', JSON.stringify(state.ratings));
+  } catch (err) { /* private mode etc. — in-memory state still works */ }
+}
+
 function loadStoredProject() {
   try {
     const raw = localStorage.getItem('rd-project');
@@ -543,12 +550,44 @@ async function loadStatus() {
     const status = await api('/api/status');
     state.status = status;
     updateBrand();
+    renderTopbarRepos(status && status.repos);
     if (status && status.running && !state.running) {
       beginPolling(state.runKind || 'run'); // attach to an already-running pipeline
     }
   } catch (err) {
     toast('Could not reach the server: ' + err.message, 'error');
   }
+}
+
+/** 'https://github.com/o/r/tree/dev/sub' -> 'o/r@dev', '~/code/thing' -> 'thing'. */
+function repoLabel(source) {
+  const s = String(source);
+  const m = s.match(/github\.com[/:]([^/]+)\/([^/#?]+)(?:\/tree\/([^/#?]+))?/);
+  if (m) {
+    let label = m[1] + '/' + m[2].replace(/\.git$/, '');
+    if (m[3]) label += '@' + decodeURIComponent(m[3]);
+    return label;
+  }
+  const parts = s.replace(/\/+$/, '').split('/');
+  return parts[parts.length - 1] || s;
+}
+
+/** The project's repos — a horizontal strip across the page, right below the
+ * header. One chip per repo; hidden entirely for seed-only projects. */
+function renderTopbarRepos(repos) {
+  const strip = $('#repo-strip');
+  const host = $('#topbar-repos');
+  if (!strip || !host) return; // stale cached index.html
+  const list = Array.isArray(repos) ? repos.filter(present) : [];
+  host.replaceChildren();
+  if (list.length === 0) {
+    strip.hidden = true;
+    return;
+  }
+  for (const source of list) {
+    host.append(el('span', { class: 'repo-chip', title: String(source) }, repoLabel(source)));
+  }
+  strip.hidden = false;
 }
 
 /* ======================================================================
@@ -644,6 +683,54 @@ function switchProject(name) {
   toast('Switched to ' + state.activeProject, 'info', 2600);
 }
 
+/* --- rename the active project (pencil next to the brand) ------------------ */
+
+function startRenameProject() {
+  const form = $('#project-rename-form');
+  const input = $('#project-rename-input');
+  const brandBtn = $('#project-menu-btn');
+  const editBtn = $('#project-rename-btn');
+  if (!form || !input || !brandBtn) return;
+  closeProjectMenu();
+  brandBtn.hidden = true;
+  if (editBtn) editBtn.hidden = true;
+  form.hidden = false;
+  input.value = activeName() || '';
+  input.focus();
+  input.select();
+}
+
+function endRenameProject() {
+  const form = $('#project-rename-form');
+  const brandBtn = $('#project-menu-btn');
+  const editBtn = $('#project-rename-btn');
+  if (form) form.hidden = true;
+  if (brandBtn) brandBtn.hidden = false;
+  if (editBtn) editBtn.hidden = false;
+}
+
+async function submitRenameProject() {
+  const input = $('#project-rename-input');
+  const newName = input ? input.value.trim() : '';
+  const oldName = activeName();
+  endRenameProject();
+  if (!newName || newName === oldName) return;
+  try {
+    await api('/api/project/rename', { json: { name: newName } });
+  } catch (err) {
+    toast('Rename failed: ' + err.message, 'error');
+    return;
+  }
+  if (state.activeProject) {
+    state.activeProject = newName; // keep the stored selection valid
+    storeProject(newName);
+  }
+  await loadProjects(); // refreshes active_default after a launch-project rename
+  updateBrand();
+  loadStatus();
+  toast('Renamed to ' + newName, 'success', 2600);
+}
+
 /** Re-fetch everything for the (newly) active project. */
 function refreshAllViews() {
   state.loaded.profile = false;
@@ -663,15 +750,52 @@ function refreshAllViews() {
 
 let modalReturnFocus = null;
 
-const MODAL_FIELD_IDS = ['np-name', 'np-desc', 'np-repos', 'np-cats', 'np-cancel', 'np-create'];
+const MODAL_FIELD_IDS = ['np-name', 'np-repos', 'np-cats-other', 'np-cancel', 'np-create'];
+
+/* Common arXiv categories in plain language; the free-text field below the
+   grid covers everything else (https://arxiv.org/category_taxonomy). */
+const ARXIV_CATEGORIES = [
+  ['cs.RO', 'Robotics'],
+  ['cs.LG', 'Machine learning'],
+  ['cs.CV', 'Computer vision'],
+  ['cs.CL', 'Language & NLP'],
+  ['cs.AI', 'AI (general)'],
+  ['cs.NE', 'Neural & evolutionary computing'],
+  ['cs.MA', 'Multi-agent systems'],
+  ['cs.HC', 'Human-computer interaction'],
+  ['eess.SY', 'Systems & control'],
+  ['eess.IV', 'Image & video processing'],
+  ['eess.AS', 'Audio & speech'],
+  ['stat.ML', 'ML theory & statistics'],
+  ['math.OC', 'Optimization & control'],
+  ['cs.DC', 'Distributed computing'],
+  ['cs.SE', 'Software engineering'],
+  ['cs.CR', 'Security & cryptography'],
+];
+
+function renderCatsGrid(checked) {
+  const grid = $('#np-cats-grid');
+  if (!grid) return;
+  const active = new Set(checked && checked.length ? checked : ['cs.LG']);
+  grid.replaceChildren();
+  for (const [code, label] of ARXIV_CATEGORIES) {
+    const box = el('input', { type: 'checkbox', value: code, 'aria-label': label + ' (' + code + ')' });
+    box.checked = active.has(code);
+    grid.append(el('label', { class: 'cat-chip' },
+      box,
+      el('span', { class: 'cat-label' }, label),
+      el('span', { class: 'cat-code' }, code)));
+  }
+}
 
 function openNewProjectModal() {
   const backdrop = $('#modal-backdrop');
   if (!backdrop) return;
   $('#np-name').value = '';
-  $('#np-desc').value = '';
   $('#np-repos').value = '';
-  $('#np-cats').value = 'cs.LG';
+  const other = $('#np-cats-other');
+  if (other) other.value = '';
+  renderCatsGrid();
   const errEl = $('#np-error');
   errEl.hidden = true;
   errEl.textContent = '';
@@ -720,9 +844,17 @@ async function submitNewProject() {
     errEl.hidden = false;
     return;
   }
-  const description = $('#np-desc').value.trim();
+  // Description is deliberately gone from the dialog: the profile stage
+  // deep-dives the repos anyway, so a hand-written blurb added nothing.
+  const description = '';
   const repos = $('#np-repos').value.split('\n').map((s) => s.trim()).filter(Boolean);
-  let categories = $('#np-cats').value.split(',').map((s) => s.trim()).filter(Boolean);
+  const grid = $('#np-cats-grid');
+  const picked = grid
+    ? Array.from(grid.querySelectorAll('input:checked')).map((box) => box.value)
+    : [];
+  const other = $('#np-cats-other');
+  const extras = (other ? other.value : '').split(',').map((s) => s.trim()).filter(Boolean);
+  let categories = picked.concat(extras.filter((c) => !picked.includes(c)));
   if (categories.length === 0) categories = ['cs.LG'];
 
   const create = $('#np-create');
@@ -1152,9 +1284,27 @@ function renderRating(host, arxivId, forceButtons) {
     }, spec.recorded);
     const change = el('button', { class: 'btn btn-ghost btn-small', type: 'button' }, 'Change');
     change.addEventListener('click', () => renderRating(host, arxivId, true));
+    const remove = el('button', {
+      class: 'btn btn-ghost btn-small', type: 'button',
+      title: 'Remove this rating — the paper goes back to unrated',
+    }, 'Remove');
+    remove.addEventListener('click', async () => {
+      remove.disabled = true;
+      try {
+        await api('/api/rate', { json: { arxiv_id: arxivId, verdict: 'clear' } });
+        clearRating(arxivId);
+        renderRating(host, arxivId);
+        toast('Rating removed', 'info');
+        if (state.loaded.settings) loadMemory();
+      } catch (err) {
+        remove.disabled = false;
+        toast('Could not remove rating: ' + err.message, 'error');
+      }
+    });
     host.append(recorded);
     if (existing.note) host.append(el('span', { class: 'rating-note', title: existing.note }, '“' + existing.note + '”'));
     host.append(change);
+    host.append(remove);
     return;
   }
 
@@ -1615,6 +1765,7 @@ function toastHint() {
 
 async function loadSettings() {
   state.loaded.settings = true;
+  loadTuning();
   const textarea = $('#config-yaml');
   try {
     const data = await api('/api/config');
@@ -1624,6 +1775,166 @@ async function loadSettings() {
     toast('Could not load config: ' + err.message, 'error');
   }
   loadMemory();
+}
+
+/* ---------- tuning panel: the day-to-day knobs as real controls ---------- */
+
+const TUNABLES = [
+  { key: 'filter.triage_threshold', label: 'Triage threshold', type: 'range', min: 0, max: 10 },
+  { key: 'filter.min_relevance', label: 'Min relevance', type: 'range', min: 0, max: 10 },
+  { key: 'filter.min_actionability', label: 'Min actionability', type: 'range', min: 0, max: 10 },
+  { key: 'arxiv.lookback_days', label: 'Lookback (days)', type: 'range', min: 1, max: 14 },
+  { key: 'filter.max_items', label: 'Papers per digest', type: 'number', min: 1, max: 20 },
+  { key: 'arxiv.max_results', label: 'Fetch cap per run', type: 'number', min: 50, max: 2000 },
+  { key: 'profile.max_age_hours', label: 'Profile max age (h)', type: 'number', min: 1, max: 168 },
+  { key: 'models.backend', label: 'Claude backend', type: 'select',
+    options: [['auto', 'Auto'], ['claude-code', 'Claude login'], ['api', 'API key']] },
+  { key: 'sources.hf_daily_papers', label: 'HF daily-papers feed', type: 'toggle' },
+  { key: 'profile.pull_repos', label: 'Git-pull repos before profiling', type: 'toggle' },
+];
+
+function renderTuning(values) {
+  const grid = $('#tuning-grid');
+  if (!grid) return; // stale cached index.html
+  grid.replaceChildren();
+  for (const spec of TUNABLES) {
+    const value = values[spec.key];
+    const id = 'tune-' + spec.key.replace(/\./g, '-');
+    if (spec.type === 'range') {
+      const out = el('output', { class: 'tune-val' }, String(value));
+      const slider = el('input', { type: 'range', id, min: spec.min, max: spec.max, step: 1 });
+      slider.value = value;
+      slider.dataset.key = spec.key;
+      slider.addEventListener('input', () => { out.textContent = slider.value; });
+      grid.append(el('div', { class: 'tune-row' },
+        el('label', { for: id }, spec.label),
+        el('div', { class: 'tune-inline' }, slider, out)));
+      continue;
+    }
+    if (spec.type === 'toggle') {
+      const box = el('input', { type: 'checkbox', id });
+      box.checked = Boolean(value);
+      box.dataset.key = spec.key;
+      grid.append(el('label', { class: 'tune-row tune-toggle', for: id },
+        box, el('span', null, spec.label)));
+      continue;
+    }
+    let control;
+    if (spec.type === 'number') {
+      control = el('input', { type: 'number', id, min: spec.min, max: spec.max, step: 1, class: 'tune-num' });
+      control.value = value;
+    } else if (spec.type === 'time') {
+      control = el('input', { type: 'time', id, class: 'tune-num' });
+      control.value = value || '';
+    } else { // select
+      control = el('select', { id, class: 'tune-num' },
+        spec.options.map(([v, label]) => {
+          const opt = el('option', { value: v }, label);
+          if (v === value) opt.selected = true;
+          return opt;
+        }));
+    }
+    control.dataset.key = spec.key;
+    grid.append(el('div', { class: 'tune-row' }, el('label', { for: id }, spec.label), control));
+  }
+  renderScheduleControls(grid, values);
+}
+
+const WEEKDAY_LABELS = [
+  ['monday', 'Monday'], ['tuesday', 'Tuesday'], ['wednesday', 'Wednesday'],
+  ['thursday', 'Thursday'], ['friday', 'Friday'], ['saturday', 'Saturday'],
+  ['sunday', 'Sunday'],
+];
+
+/** Schedule = three linked controls: Off / Every day / Once a week, the run
+ * time, and (for weekly) the day. Collected by saveTuning, not data-key. */
+function renderScheduleControls(grid, values) {
+  const time = values['schedule.daily_at'];
+  const mode = !time ? 'off' : (values['schedule.frequency'] === 'weekly' ? 'weekly' : 'daily');
+
+  const modeSel = el('select', { id: 'tune-schedule-mode', class: 'tune-num' },
+    [['off', 'Off'], ['daily', 'Every day'], ['weekly', 'Once a week']].map(([v, label]) => {
+      const opt = el('option', { value: v }, label);
+      if (v === mode) opt.selected = true;
+      return opt;
+    }));
+
+  const timeInput = el('input', { type: 'time', id: 'tune-schedule-time', class: 'tune-num' });
+  timeInput.value = time || '07:30';
+
+  const daySel = el('select', { id: 'tune-schedule-day', class: 'tune-num' },
+    WEEKDAY_LABELS.map(([v, label]) => {
+      const opt = el('option', { value: v }, label);
+      if (v === (values['schedule.weekday'] || 'monday')) opt.selected = true;
+      return opt;
+    }));
+
+  const sync = () => {
+    timeInput.disabled = modeSel.value === 'off';
+    daySel.disabled = modeSel.value !== 'weekly';
+  };
+  modeSel.addEventListener('change', sync);
+  sync();
+
+  grid.append(
+    el('div', { class: 'tune-row' }, el('label', { for: 'tune-schedule-mode' }, 'Scheduled runs'), modeSel),
+    el('div', { class: 'tune-row' }, el('label', { for: 'tune-schedule-time' }, 'Run time'), timeInput),
+    el('div', { class: 'tune-row' }, el('label', { for: 'tune-schedule-day' }, 'Day of week'), daySel),
+  );
+}
+
+async function loadTuning() {
+  const grid = $('#tuning-grid');
+  if (!grid) return;
+  try {
+    const data = await api('/api/config/values');
+    renderTuning(data && data.values ? data.values : {});
+  } catch (err) {
+    grid.replaceChildren(el('p', { class: 'muted' }, 'Could not load settings: ' + err.message));
+  }
+}
+
+async function saveTuning() {
+  const grid = $('#tuning-grid');
+  const errEl = $('#tuning-error');
+  const btn = $('#tuning-save');
+  if (!grid) return;
+  if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
+  const values = {};
+  for (const node of grid.querySelectorAll('[data-key]')) {
+    const key = node.dataset.key;
+    if (node.type === 'checkbox') values[key] = node.checked;
+    else if (node.type === 'range' || node.type === 'number') values[key] = Number(node.value);
+    else if (node.type === 'time') values[key] = node.value || null;
+    else values[key] = node.value;
+  }
+  const modeSel = $('#tune-schedule-mode');
+  if (modeSel) {
+    if (modeSel.value === 'off') {
+      values['schedule.daily_at'] = null;
+    } else {
+      const timeInput = $('#tune-schedule-time');
+      values['schedule.daily_at'] = (timeInput && timeInput.value) || '07:30';
+      values['schedule.frequency'] = modeSel.value;
+      if (modeSel.value === 'weekly') {
+        const daySel = $('#tune-schedule-day');
+        values['schedule.weekday'] = daySel ? daySel.value : 'monday';
+      }
+    }
+  }
+  if (btn) { btn.disabled = true; btn.textContent = 'Saving…'; }
+  try {
+    await api('/api/config/values', { json: { values }, method: 'PATCH' });
+    toast('Settings saved', 'success');
+    state.loaded.settings = false; // the yaml underneath changed
+    loadSettings();
+    loadStatus(); // the schedule may have changed
+  } catch (err) {
+    if (errEl) { errEl.textContent = err.message; errEl.hidden = false; }
+    else toast('Could not save settings: ' + err.message, 'error');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Save tuning'; }
+  }
 }
 
 async function saveConfig() {
@@ -1839,11 +2150,29 @@ function init() {
   const stopBtn = $('#run-stop'); // guarded: a stale cached index.html may lack it
   if (stopBtn) stopBtn.addEventListener('click', stopRun);
   $('#config-save').addEventListener('click', saveConfig);
+  const tuningSave = $('#tuning-save');
+  if (tuningSave) tuningSave.addEventListener('click', saveTuning);
 
   /* project dropdown */
   $('#project-menu-btn').addEventListener('click', toggleProjectMenu);
   document.addEventListener('click', onDocumentClick);
   document.addEventListener('keydown', onDocumentKeydown);
+
+  /* inline project rename (guarded: a stale cached index.html may lack it) */
+  const renameBtn = $('#project-rename-btn');
+  if (renameBtn) renameBtn.addEventListener('click', startRenameProject);
+  const renameForm = $('#project-rename-form');
+  if (renameForm) {
+    renameForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      submitRenameProject();
+    });
+    const renameInput = $('#project-rename-input');
+    renameInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') endRenameProject();
+    });
+    renameInput.addEventListener('blur', endRenameProject); // click-away cancels
+  }
 
   /* jargon popover dismissal on any timeline/page scroll (capture: inner panes too) */
   document.addEventListener('scroll', onAnyScroll, true);

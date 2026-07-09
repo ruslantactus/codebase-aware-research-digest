@@ -26,6 +26,9 @@ class Memory:
         # Ratings present at load time — used by save() to merge only the
         # ratings *this* process appended on top of whatever is on disk.
         self._loaded_ratings_count = len(self.data["ratings"])
+        # Papers whose ratings this process deleted; save() filters them out
+        # of the on-disk list too, or the merge would resurrect them.
+        self._removed_ids: set[str] = set()
 
     # -- persistence ---------------------------------------------------
 
@@ -67,6 +70,11 @@ class Memory:
         disk_ratings = disk.get("ratings")
         if not isinstance(disk_ratings, list):
             disk_ratings = []
+        if self._removed_ids:
+            disk_ratings = [
+                r for r in disk_ratings
+                if strip_version(str(r.get("arxiv_id", ""))) not in self._removed_ids
+            ]
         merged = dict(self.data)
         merged["seen"] = {**disk_seen, **self.data["seen"]}
         merged["ratings"] = disk_ratings + self.data["ratings"][self._loaded_ratings_count:]
@@ -121,6 +129,24 @@ class Memory:
                 "date": datetime.now(timezone.utc).isoformat(),
             }
         )
+
+    def remove_ratings(self, arxiv_id: str) -> int:
+        """Delete every rating for a paper (the UI's undo). Returns the count
+        removed. The prefix/suffix bookkeeping keeps save()'s merge exact:
+        items loaded from disk stay 'disk-owned', later additions stay ours."""
+        arxiv_id = strip_version(arxiv_id)
+
+        def keeps(r: dict) -> bool:
+            return strip_version(str(r.get("arxiv_id", ""))) != arxiv_id
+
+        prefix = [r for r in self.data["ratings"][: self._loaded_ratings_count] if keeps(r)]
+        suffix = [r for r in self.data["ratings"][self._loaded_ratings_count :] if keeps(r)]
+        removed = len(self.data["ratings"]) - len(prefix) - len(suffix)
+        if removed:
+            self.data["ratings"] = prefix + suffix
+            self._loaded_ratings_count = len(prefix)
+            self._removed_ids.add(arxiv_id)
+        return removed
 
     def recent_feedback(self, n: int = 20) -> str:
         lines = []

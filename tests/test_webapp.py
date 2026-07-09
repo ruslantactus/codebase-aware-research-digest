@@ -112,8 +112,25 @@ def test_status_empty_state(client):
         "last_digest_date": None,
         "profile_generated_at": None,
         "profile_fresh": False,
-        "schedule": {"daily_at": None, "ran_today": False},
+        "schedule": {
+            "daily_at": None,
+            "frequency": "daily",
+            "weekday": "monday",
+            "ran_today": False,
+        },
+        "repos": [],
     }
+
+
+def test_status_lists_repos(client, config_path):
+    text = config_path.read_text(encoding="utf-8")
+    config_path.write_text(
+        text + 'repos:\n  - https://github.com/o/r\n  - "~/code/local-repo"\n',
+        encoding="utf-8",
+    )
+    assert client.get("/api/status").json()["repos"] == [
+        "https://github.com/o/r", "~/code/local-repo",
+    ]
 
 
 def test_status_reflects_digests_and_profile(client, config_path, make_paper):
@@ -222,6 +239,25 @@ def test_rate_rejects_bad_verdict(client, config_path):
     assert Memory.load(load_config(config_path).state_dir).data["ratings"] == []
 
 
+def test_rate_clear_removes_rating_end_to_end(client, config_path):
+    client.post("/api/rate", json={"arxiv_id": "2507.00001", "verdict": "up", "note": "solid"})
+    client.post("/api/rate", json={"arxiv_id": "2507.00002", "verdict": "adopted"})
+    resp = client.post("/api/rate", json={"arxiv_id": "2507.00001", "verdict": "clear"})
+    assert resp.status_code == 200
+    assert resp.json() == {"ok": True, "removed": 1}
+    # gone from disk — the merge-on-save must not resurrect it
+    ratings = Memory.load(load_config(config_path).state_dir).data["ratings"]
+    assert [r["arxiv_id"] for r in ratings] == ["2507.00002"]
+    body = client.get("/api/memory").json()
+    assert all("2507.00001" not in line for line in body["feedback"])
+    # clearing an adopted paper retracts the adoption too
+    client.post("/api/rate", json={"arxiv_id": "2507.00002", "verdict": "clear"})
+    assert client.get("/api/memory").json()["adopted"] == []
+    # clearing something unrated is a harmless no-op
+    resp = client.post("/api/rate", json={"arxiv_id": "2507.09999", "verdict": "clear"})
+    assert resp.json() == {"ok": True, "removed": 0}
+
+
 def test_memory_lists_adopted(client, config_path):
     client.post(
         "/api/rate",
@@ -268,6 +304,89 @@ def test_config_put_invalid_400_leaves_file_untouched(
     assert "\n" not in error  # one-line message
     assert config_path.read_text(encoding="utf-8") == original
     assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".config-check-")] == []
+
+
+# --- tuning panel (structured config values) ---------------------------------
+
+
+def test_config_values_get_returns_current_settings(client):
+    values = client.get("/api/config/values").json()["values"]
+    assert values["filter.triage_threshold"] == 6
+    assert values["arxiv.lookback_days"] == 4
+    assert values["sources.hf_daily_papers"] is True
+    assert values["models.backend"] == "auto"
+    assert values["schedule.daily_at"] is None
+    assert values["profile.pull_repos"] is False
+
+
+def test_config_values_patch_preserves_comments(client, config_path):
+    config_path.write_text(
+        "# keep me\n"
+        "project:\n"
+        "  name: webproj\n"
+        "filter:\n"
+        "  triage_threshold: 6  # and me\n"
+        f'state_dir: "{load_config(config_path).state_dir}"\n',
+        encoding="utf-8",
+    )
+    resp = client.patch("/api/config/values", json={"values": {
+        "filter.triage_threshold": 8,
+        "schedule.daily_at": "07:30",
+        "profile.pull_repos": True,
+        "sources.hf_daily_papers": False,
+    }})
+    assert resp.status_code == 200
+    text = config_path.read_text(encoding="utf-8")
+    assert "# keep me" in text
+    assert "triage_threshold: 8" in text
+    cfg = load_config(config_path)
+    assert cfg.filter.triage_threshold == 8
+    assert cfg.schedule.daily_at == "07:30"
+    assert cfg.profile.pull_repos is True
+    assert cfg.sources.hf_daily_papers is False
+    # clearing the schedule writes null
+    assert client.patch(
+        "/api/config/values", json={"values": {"schedule.daily_at": None}}
+    ).status_code == 200
+    assert load_config(config_path).schedule.daily_at is None
+
+
+def test_config_values_patch_weekly_schedule(client, config_path):
+    resp = client.patch("/api/config/values", json={"values": {
+        "schedule.daily_at": "08:00",
+        "schedule.frequency": "weekly",
+        "schedule.weekday": "friday",
+    }})
+    assert resp.status_code == 200
+    cfg = load_config(config_path)
+    assert cfg.schedule.daily_at == "08:00"
+    assert cfg.schedule.frequency == "weekly"
+    assert cfg.schedule.weekday == "friday"
+    schedule = client.get("/api/status").json()["schedule"]
+    assert schedule["frequency"] == "weekly"
+    assert schedule["weekday"] == "friday"
+    # bad weekday is rejected server-side
+    resp = client.patch(
+        "/api/config/values", json={"values": {"schedule.weekday": "someday"}}
+    )
+    assert resp.status_code == 400
+    assert "one of" in resp.json()["error"]
+
+
+@pytest.mark.parametrize("values, fragment", [
+    ({"nope.nothing": 1}, "unknown setting"),
+    ({"filter.triage_threshold": 11}, "between 0 and 10"),
+    ({"filter.triage_threshold": "high"}, "whole number"),
+    ({"models.backend": "openai"}, "one of"),
+    ({"schedule.daily_at": "7:30pm"}, "HH:MM"),
+    ({"profile.pull_repos": "yes"}, "true or false"),
+])
+def test_config_values_patch_rejects_bad_input(client, config_path, values, fragment):
+    original = config_path.read_text(encoding="utf-8")
+    resp = client.patch("/api/config/values", json={"values": values})
+    assert resp.status_code == 400
+    assert fragment in resp.json()["error"]
+    assert config_path.read_text(encoding="utf-8") == original  # nothing written
 
 
 # --- run endpoint -------------------------------------------------------------
@@ -518,6 +637,110 @@ def test_create_project_duplicate_name_400(client):
     assert _create_project(client, "webproj").status_code == 400
 
 
+# --- registry hygiene: renames must not spawn duplicate projects ------------------
+
+
+def test_startup_reconciles_registry_after_offline_rename(config_path, rd_home):
+    # Simulate the real-world bug: the project was registered as "oldname",
+    # its yaml was renamed to "webproj" while no server ran, and a stale
+    # relative-path duplicate entry exists. Startup must collapse all of it
+    # into one entry with the current name and an absolute path.
+    registry = rd_home / "projects.json"
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    registry.write_text(json.dumps({"projects": [
+        {"name": "oldname", "config_path": str(config_path)},
+        {"name": "webproj", "config_path": "config.yaml"},  # relative dup
+    ]}), encoding="utf-8")
+    client = TestClient(webapp.create_app(config_path, start_scheduler=False))
+    body = client.get("/api/projects").json()
+    assert [p["name"] for p in body["projects"]] == ["webproj"]
+    stored = json.loads(registry.read_text(encoding="utf-8"))["projects"]
+    assert stored == [
+        {"name": "webproj", "config_path": str(config_path.resolve())}
+    ]
+    # the old name no longer resolves; the current one does
+    assert client.get("/api/status?project=oldname").status_code == 404
+
+
+def test_put_config_syncs_registry_when_yaml_renames_project(client, config_path):
+    new_yaml = config_path.read_text(encoding="utf-8").replace(
+        "name: webproj", "name: fresh-name"
+    )
+    assert client.put("/api/config", json={"yaml": new_yaml}).status_code == 200
+    body = client.get("/api/projects").json()
+    assert body["active_default"] == "fresh-name"
+    names = [p["name"] for p in body["projects"]]
+    assert names.count("fresh-name") == 1 and "webproj" not in names
+    assert client.get("/api/status?project=fresh-name").status_code == 200
+
+
+# --- project rename ---------------------------------------------------------------
+
+
+def test_rename_launch_project_preserves_comments_and_updates_everything(
+    client, config_path, rd_home
+):
+    config_path.write_text(
+        "# my precious comment\n"
+        "project:\n"
+        "  name: webproj  # inline note\n"
+        "  description: desc stays\n"
+        "state_dir: state\n",
+        encoding="utf-8",
+    )
+    resp = client.post("/api/project/rename", json={"name": "Tactus Research"})
+    assert resp.status_code == 200
+    assert resp.json() == {"ok": True, "name": "Tactus Research"}
+
+    text = config_path.read_text(encoding="utf-8")
+    assert '  name: "Tactus Research"' in text
+    assert "# my precious comment" in text  # comments survive the rewrite
+    assert "description: desc stays" in text
+    assert load_config(config_path).project.name == "Tactus Research"
+
+    # live resolution follows without a restart: registry, default, ?project=
+    body = client.get("/api/projects").json()
+    assert body["active_default"] == "Tactus Research"
+    assert any(p["name"] == "Tactus Research" for p in body["projects"])
+    assert all(p["name"] != "webproj" for p in body["projects"])
+    assert client.get("/api/status?project=Tactus Research").status_code == 200
+    assert client.get("/api/status").json()["project"] == "Tactus Research"
+
+
+def test_rename_registered_project_via_project_param(client):
+    assert _create_project(client, "other").status_code == 200
+    resp = client.post("/api/project/rename?project=other", json={"name": "other2"})
+    assert resp.status_code == 200
+    assert client.get("/api/status?project=other2").json()["project"] == "other2"
+    assert client.get("/api/status?project=other").status_code == 404  # old name gone
+
+
+def test_rename_validation_errors(client):
+    assert _create_project(client, "twin").status_code == 200
+    for name, fragment in [
+        ("", "empty"),
+        ("   ", "empty"),
+        ("a/b", "path separators"),
+        ("twin", "already registered"),  # collides with another project
+    ]:
+        resp = client.post("/api/project/rename", json={"name": name})
+        assert resp.status_code == 400, name
+        assert fragment in resp.json()["error"]
+    # renaming to your own current name is a no-op, not an error
+    assert client.post("/api/project/rename", json={"name": "webproj"}).status_code == 200
+    assert client.post("/api/project/rename?project=nope", json={"name": "x"}).status_code == 404
+
+
+def test_rename_inserts_name_when_project_block_is_missing(client, config_path):
+    config_path.write_text(
+        f'state_dir: "{load_config(config_path).state_dir}"\n', encoding="utf-8"
+    )
+    # the launch name is still "webproj" in the registry; default name on disk
+    resp = client.post("/api/project/rename?project=webproj", json={"name": "named"})
+    assert resp.status_code == 200
+    assert load_config(config_path).project.name == "named"
+
+
 # --- ?project= resolution ---------------------------------------------------------
 
 
@@ -672,11 +895,14 @@ def test_profile_refresh_uses_resolved_project_config(client, monkeypatch):
 # --- daily scheduler -------------------------------------------------------------
 
 
-def _add_schedule(config_path, daily_at="07:30"):
+def _add_schedule(config_path, daily_at="07:30", frequency=None, weekday=None):
     text = config_path.read_text(encoding="utf-8")
-    config_path.write_text(
-        text + f'schedule:\n  daily_at: "{daily_at}"\n', encoding="utf-8"
-    )
+    block = f'schedule:\n  daily_at: "{daily_at}"\n'
+    if frequency:
+        block += f"  frequency: {frequency}\n"
+    if weekday:
+        block += f"  weekday: {weekday}\n"
+    config_path.write_text(text + block, encoding="utf-8")
 
 
 class _Trigger:
@@ -767,6 +993,19 @@ def test_scheduler_noop_without_daily_at(config_path):
     assert trigger.calls == 0
 
 
+def test_scheduler_weekly_fires_only_on_its_weekday(config_path):
+    _add_schedule(config_path, frequency="weekly", weekday="monday")
+    trigger = _Trigger()
+    sched = webapp.DailyScheduler(config_path, trigger)
+    # 2026-07-07 is a Tuesday: a weekly Monday schedule stays quiet all day
+    assert sched.tick(now=datetime(2026, 7, 7, 9, 0)) is False
+    assert trigger.calls == 0
+    # the following Monday fires (with catch-up after the time), exactly once
+    assert sched.tick(now=datetime(2026, 7, 13, 8, 15)) is True
+    assert sched.tick(now=datetime(2026, 7, 13, 8, 16)) is False
+    assert trigger.calls == 1
+
+
 def test_scheduler_trigger_runs_the_api_run_code_path(config_path, monkeypatch):
     _add_schedule(config_path)
     app = webapp.create_app(config_path, start_scheduler=False)
@@ -786,6 +1025,8 @@ def test_status_schedule_reports_daily_at_and_ran_today(config_path):
     client = TestClient(webapp.create_app(config_path, start_scheduler=False))
     assert client.get("/api/status").json()["schedule"] == {
         "daily_at": "07:30",
+        "frequency": "daily",
+        "weekday": "monday",
         "ran_today": False,
     }
     out = Path(load_config(config_path).delivery.output_dir)

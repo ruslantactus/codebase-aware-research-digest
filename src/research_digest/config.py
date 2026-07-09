@@ -65,8 +65,15 @@ class ScheduleConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     # 24-hour local time ("HH:MM"). When set, `research-digest ui` runs the
-    # launch project's digest daily at (or, catching up, after) this time.
+    # launch project's digest at (or, catching up, after) this time — every
+    # day, or once a week when frequency is "weekly". None disables the
+    # schedule. (The name predates weekly mode; it is simply the run time.)
     daily_at: Optional[str] = None
+    frequency: Literal["daily", "weekly"] = "daily"
+    # Which day a weekly schedule fires on; ignored for daily schedules.
+    weekday: Literal[
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"
+    ] = "monday"
 
     @field_validator("daily_at")
     @classmethod
