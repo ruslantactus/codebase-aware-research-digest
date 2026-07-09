@@ -442,6 +442,33 @@ _TUNABLES: dict[str, dict] = {
 }
 
 
+def _validated_atomic_save(target: Path, text: str, check=None) -> Optional[str]:
+    """Write `text` to `target` only if it passes load_config — via a temp
+    file in the same directory plus os.replace, so the save is atomic and a
+    half-write is impossible. `check(config)` may veto with an error message.
+    Returns None on success, else a human-readable error."""
+    tmp_dir = tempfile.mkdtemp(dir=target.parent, prefix=".config-check-")
+    tmp = Path(tmp_dir) / target.name
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        try:
+            config = load_config(tmp)
+        except ConfigError as exc:
+            return " ".join(str(exc).split()).replace(str(tmp), target.name)
+        if check is not None:
+            error = check(config)
+            if error:
+                return error
+        os.replace(tmp, target)
+        return None
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+            os.rmdir(tmp_dir)
+        except OSError:
+            pass
+
+
 def _render_tunable(dotted: str, value) -> str:
     """Validate one tunable and return its YAML scalar text; ValueError with a
     human message otherwise."""
@@ -820,30 +847,21 @@ def create_app(config_path: Path, start_scheduler: bool = True) -> FastAPI:
         if new_name in taken - {old_name}:
             return bad(f"project '{new_name}' is already registered")
 
-        # Textual rewrite, then verify through the real loader via a temp file
-        # in the same directory; os.replace makes the save atomic.
+        # Textual rewrite, verified through the real loader before an atomic
+        # replace — and the new name must actually have taken effect.
         new_text = _set_yaml_scalar(
             target.read_text(encoding="utf-8"), "project", "name", json.dumps(new_name)
         )
-        tmp_dir = tempfile.mkdtemp(dir=target.parent, prefix=".rename-check-")
-        tmp = Path(tmp_dir) / target.name
-        try:
-            tmp.write_text(new_text, encoding="utf-8")
-            try:
-                if load_config(tmp).project.name != new_name:
-                    raise ConfigError("name did not take")
-            except ConfigError:
-                return bad(
-                    "could not rewrite this config automatically — rename it "
-                    "in Settings by editing project.name"
-                )
-            os.replace(tmp, target)
-        finally:
-            try:
-                tmp.unlink(missing_ok=True)
-                os.rmdir(tmp_dir)
-            except OSError:
-                pass
+        rewrite_failed = (
+            "could not rewrite this config automatically — rename it "
+            "in Settings by editing project.name"
+        )
+        error = _validated_atomic_save(
+            target, new_text,
+            check=lambda cfg: None if cfg.project.name == new_name else rewrite_failed,
+        )
+        if error is not None:
+            return bad(rewrite_failed)
 
         registry = _read_registry()
         for entry in registry:
@@ -1047,48 +1065,18 @@ def create_app(config_path: Path, start_scheduler: bool = True) -> FastAPI:
                 )
             section, key = dotted.split(".", 1)
             text = _set_yaml_scalar(text, section, key, rendered)
-        # Same validate-then-atomically-replace dance as PUT /api/config.
-        tmp_dir = tempfile.mkdtemp(dir=target.parent, prefix=".tune-check-")
-        tmp = Path(tmp_dir) / target.name
-        try:
-            tmp.write_text(text, encoding="utf-8")
-            try:
-                load_config(tmp)
-            except ConfigError as exc:
-                message = " ".join(str(exc).split()).replace(str(tmp), target.name)
-                return JSONResponse(status_code=400, content={"error": message})
-            os.replace(tmp, target)
-        finally:
-            try:
-                tmp.unlink(missing_ok=True)
-                os.rmdir(tmp_dir)
-            except OSError:
-                pass
+        error = _validated_atomic_save(target, text)
+        if error is not None:
+            return JSONResponse(status_code=400, content={"error": error})
         return {"ok": True}
 
     @app.put("/api/config")
     def api_config_put(body: ConfigBody, project: Optional[str] = None):
         nonlocal launch_name
         target = _resolve_config_path(project)
-        # Validate through the exact yaml+Config path load_config uses, via a
-        # temp file in the same directory; on success the temp file itself is
-        # os.replace()d over the config — an atomic save, never a half-write.
-        tmp_dir = tempfile.mkdtemp(dir=target.parent, prefix=".config-check-")
-        tmp = Path(tmp_dir) / target.name
-        try:
-            tmp.write_text(body.yaml, encoding="utf-8")
-            try:
-                load_config(tmp)
-            except ConfigError as exc:
-                message = " ".join(str(exc).split()).replace(str(tmp), target.name)
-                return JSONResponse(status_code=400, content={"error": message})
-            os.replace(tmp, target)
-        finally:
-            try:
-                tmp.unlink(missing_ok=True)
-                os.rmdir(tmp_dir)
-            except OSError:
-                pass
+        error = _validated_atomic_save(target, body.yaml)
+        if error is not None:
+            return JSONResponse(status_code=400, content={"error": error})
         # A raw-yaml edit may have renamed the project — keep the registry and
         # the live launch name in sync, or the dropdown splits into two
         # "projects" for the same config.
