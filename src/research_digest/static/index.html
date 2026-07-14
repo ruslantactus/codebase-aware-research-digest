@@ -131,7 +131,7 @@
           <ol class="gh-help-steps">
             <li>On github.com, <strong>logged into the account that owns the repos</strong>, click your avatar → <strong>Settings</strong>, then <strong>Developer settings</strong> (bottom of the left sidebar) → <strong>Personal access tokens → Fine-grained tokens → Generate new token</strong>.</li>
             <li>Set <strong>Resource owner</strong> to that account, give the token a name and expiry, and under <strong>Repository access</strong> choose “Only select repositories” and pick the ones this tool should read.</li>
-            <li>Under <strong>Permissions → Repository permissions</strong>, set <strong>Contents: Read-only</strong> (and <strong>Issues: Read-only</strong> so the profiler can see open issues). Nothing else is needed.</li>
+            <li>Under <strong>Permissions → Repository permissions</strong>, set <strong>Contents: Read-only</strong>, <strong>Issues: Read-only</strong>, and <strong>Pull requests: Read-only</strong> (GitHub requires the Pull requests permission for both the PR and the issues signals). Nothing else is needed.</li>
             <li>Click <strong>Generate token</strong>, copy the <code>github_pat_…</code> value, and paste it above. The token is verified against GitHub when you save.</li>
           </ol>
         </details>

@@ -157,10 +157,18 @@ def test_config_error_is_a_value_error():
     assert issubclass(ConfigError, ValueError)
 
 
-def test_github_token_from_env(monkeypatch):
+def test_github_token_from_env_and_stored_file(monkeypatch, tmp_path):
+    # isolate from any real ~/.research-digest/github_token on this machine
+    home = tmp_path / "home"
+    monkeypatch.setenv("RESEARCH_DIGEST_HOME", str(home))
     cfg = Config()
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     assert cfg.github_token() is None
+    # the UI-stored token is the fallback...
+    home.mkdir(parents=True)
+    (home / "github_token").write_text("stored-tok\n", encoding="utf-8")
+    assert cfg.github_token() == "stored-tok"
+    # ...but the env var wins when both exist
     monkeypatch.setenv("GITHUB_TOKEN", "tok123")
     assert cfg.github_token() == "tok123"
 

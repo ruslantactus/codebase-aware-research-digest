@@ -1898,17 +1898,20 @@ async function loadGithubToken() {
     return;
   }
   if (removeBtn) removeBtn.hidden = !(data && data.stored);
-  if (!data || !data.set) {
+  const active = Boolean(data && data.set);
+  statusEl.classList.toggle('gh-status-ok', active);
+  if (!active) {
     statusEl.textContent =
       'No token set — public repos work at a low rate limit; private repos need a token.';
     return;
   }
   if (data.source === 'env') {
     statusEl.textContent =
-      'Using the ' + data.env_var + ' environment variable (' + data.masked + ')' +
+      '✓ Using the ' + data.env_var + ' environment variable (' + data.masked + ')' +
       (data.stored ? ' — it overrides the token saved here.' : '.');
   } else {
-    statusEl.textContent = 'Token saved (' + data.masked + ') — stored on this machine only.';
+    statusEl.textContent =
+      '✓ Token saved (' + data.masked + ') — stored on this machine only and in use.';
   }
 }
 

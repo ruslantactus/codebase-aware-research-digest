@@ -288,6 +288,7 @@ a { color: var(--accent-strong); }
 /* ---------- GitHub access card (settings) ---------- */
 
 .gh-status { font-size: 13px; }
+.gh-status-ok { color: var(--good-text); font-weight: 600; }
 .gh-token-row { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 4px; }
 .gh-token-row input {
   flex: 1;

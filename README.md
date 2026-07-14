@@ -142,7 +142,7 @@ each digest `.md`; older markdown-only digests still render read-only.
   `/` aren't supported in URLs). Removing a repo invalidates the cached
   profile immediately.
 - **Private repos** need a GitHub token (a fine-grained PAT with read-only
-  *Contents* + *Issues* is enough). Easiest: paste it into the web UI under
+  *Contents*, *Issues*, and *Pull requests* is enough). Easiest: paste it into the web UI under
   **Settings → GitHub access** — it's verified against GitHub, then stored in
   `~/.research-digest/github_token` with owner-only permissions. Alternatively
   export it in the env var named by `github_token_env` (default
