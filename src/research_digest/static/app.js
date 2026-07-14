@@ -1766,6 +1766,7 @@ function toastHint() {
 async function loadSettings() {
   state.loaded.settings = true;
   loadTuning();
+  loadGithubToken();
   const textarea = $('#config-yaml');
   try {
     const data = await api('/api/config');
@@ -1881,6 +1882,69 @@ function renderScheduleControls(grid, values) {
     el('div', { class: 'tune-row' }, el('label', { for: 'tune-schedule-time' }, 'Run time'), timeInput),
     el('div', { class: 'tune-row' }, el('label', { for: 'tune-schedule-day' }, 'Day of week'), daySel),
   );
+}
+
+/* ---------- GitHub access token (settings) ---------- */
+
+async function loadGithubToken() {
+  const statusEl = $('#gh-token-status');
+  const removeBtn = $('#gh-token-remove');
+  if (!statusEl) return; // stale cached index.html
+  let data;
+  try {
+    data = await api('/api/github-token');
+  } catch (err) {
+    statusEl.textContent = 'Could not check token status: ' + err.message;
+    return;
+  }
+  if (removeBtn) removeBtn.hidden = !(data && data.stored);
+  if (!data || !data.set) {
+    statusEl.textContent =
+      'No token set — public repos work at a low rate limit; private repos need a token.';
+    return;
+  }
+  if (data.source === 'env') {
+    statusEl.textContent =
+      'Using the ' + data.env_var + ' environment variable (' + data.masked + ')' +
+      (data.stored ? ' — it overrides the token saved here.' : '.');
+  } else {
+    statusEl.textContent = 'Token saved (' + data.masked + ') — stored on this machine only.';
+  }
+}
+
+async function saveGithubToken() {
+  const input = $('#gh-token-input');
+  const errEl = $('#gh-token-error');
+  const btn = $('#gh-token-save');
+  if (!input) return;
+  if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
+  const token = input.value.trim();
+  if (!token) {
+    if (errEl) { errEl.textContent = 'Paste a token first.'; errEl.hidden = false; }
+    return;
+  }
+  if (btn) { btn.disabled = true; btn.textContent = 'Verifying…'; }
+  try {
+    const res = await api('/api/github-token', { method: 'PUT', json: { token } });
+    input.value = '';
+    toast('GitHub token ' + ((res && res.detail) || 'saved'), 'success', 6000);
+    loadGithubToken();
+  } catch (err) {
+    if (errEl) { errEl.textContent = err.message; errEl.hidden = false; }
+    else toast('Could not save token: ' + err.message, 'error');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Save token'; }
+  }
+}
+
+async function removeGithubToken() {
+  try {
+    await api('/api/github-token', { method: 'DELETE' });
+    toast('GitHub token removed', 'info');
+    loadGithubToken();
+  } catch (err) {
+    toast('Could not remove token: ' + err.message, 'error');
+  }
 }
 
 async function loadTuning() {
@@ -2152,6 +2216,18 @@ function init() {
   $('#config-save').addEventListener('click', saveConfig);
   const tuningSave = $('#tuning-save');
   if (tuningSave) tuningSave.addEventListener('click', saveTuning);
+
+  /* GitHub token card (guarded: a stale cached index.html may lack it) */
+  const ghSave = $('#gh-token-save');
+  if (ghSave) ghSave.addEventListener('click', saveGithubToken);
+  const ghRemove = $('#gh-token-remove');
+  if (ghRemove) ghRemove.addEventListener('click', removeGithubToken);
+  const ghInput = $('#gh-token-input');
+  if (ghInput) {
+    ghInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') saveGithubToken();
+    });
+  }
 
   /* project dropdown */
   $('#project-menu-btn').addEventListener('click', toggleProjectMenu);

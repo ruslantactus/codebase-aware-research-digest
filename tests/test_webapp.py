@@ -306,6 +306,80 @@ def test_config_put_invalid_400_leaves_file_untouched(
     assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".config-check-")] == []
 
 
+# --- GitHub token (Settings → GitHub access) ----------------------------------
+
+
+def test_github_token_status_empty(client, monkeypatch):
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    assert client.get("/api/github-token").json() == {
+        "set": False, "source": None, "env_var": "GITHUB_TOKEN",
+        "stored": False, "masked": None,
+    }
+
+
+def test_github_token_save_verify_and_remove(client, config_path, rd_home, monkeypatch):
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.setattr(
+        webapp, "_verify_github_token",
+        lambda token: (True, "verified — authenticated as testuser"),
+    )
+    resp = client.put(
+        "/api/github-token", json={"token": "github_pat_11AAAA_secretsecret"}
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert "testuser" in body["detail"]
+    assert "secretsecret" not in body["masked"]  # masked, never echoed whole
+
+    token_file = rd_home / "github_token"
+    assert token_file.read_text(encoding="utf-8").strip() == "github_pat_11AAAA_secretsecret"
+    assert (token_file.stat().st_mode & 0o777) == 0o600  # owner-only
+
+    status = client.get("/api/github-token").json()
+    assert status["set"] is True
+    assert status["source"] == "stored"
+    assert status["stored"] is True
+
+    # the pipeline-facing accessor picks it up (env var absent)
+    assert load_config(config_path).github_token() == "github_pat_11AAAA_secretsecret"
+
+    assert client.delete("/api/github-token").json() == {"ok": True}
+    assert not token_file.exists()
+    assert client.get("/api/github-token").json()["set"] is False
+
+
+def test_github_token_env_var_outranks_stored(client, config_path, rd_home, monkeypatch):
+    rd_home.mkdir(parents=True, exist_ok=True)
+    (rd_home / "github_token").write_text("ghp_storedtoken12345\n", encoding="utf-8")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_envtoken1234567")
+    status = client.get("/api/github-token").json()
+    assert status["source"] == "env"
+    assert status["stored"] is True
+    cfg = load_config(config_path)
+    assert cfg.github_token() == "ghp_envtoken1234567"
+    # without the env var the stored token takes over
+    monkeypatch.delenv("GITHUB_TOKEN")
+    assert cfg.github_token() == "ghp_storedtoken12345"
+
+
+def test_github_token_rejects_bad_input(client, monkeypatch):
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    assert client.put("/api/github-token", json={"token": "   "}).status_code == 400
+    resp = client.put("/api/github-token", json={"token": "two words"})
+    assert resp.status_code == 400
+    assert "whitespace" in resp.json()["error"]
+    # a token GitHub rejects (401/403) is never written to disk
+    monkeypatch.setattr(
+        webapp, "_verify_github_token",
+        lambda token: (False, "GitHub rejected this token"),
+    )
+    resp = client.put("/api/github-token", json={"token": "ghp_expiredtoken123"})
+    assert resp.status_code == 400
+    assert "rejected" in resp.json()["error"]
+    assert client.get("/api/github-token").json()["stored"] is False
+
+
 # --- tuning panel (structured config values) ---------------------------------
 
 

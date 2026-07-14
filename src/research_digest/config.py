@@ -115,6 +115,26 @@ class DeliveryConfig(BaseModel):
     notion: Optional[NotionConfig] = None
 
 
+def _digest_home() -> Path:
+    """Cross-project home (mirrors llm.digest_home; duplicated to avoid an
+    import cycle — llm imports config)."""
+    override = os.environ.get("RESEARCH_DIGEST_HOME")
+    return Path(override).expanduser() if override else Path.home() / ".research-digest"
+
+
+GITHUB_TOKEN_FILE = "github_token"
+
+
+def stored_github_token() -> Optional[str]:
+    """Token saved via the UI (Settings → GitHub access): a single line in an
+    owner-only file under the digest home. None when absent/empty."""
+    try:
+        token = (_digest_home() / GITHUB_TOKEN_FILE).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return token or None
+
+
 class Config(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -131,7 +151,13 @@ class Config(BaseModel):
     state_dir: str = ".digest_state"
 
     def github_token(self) -> Optional[str]:
-        return os.environ.get(self.github_token_env) or None
+        # The env var (per-project configurable) deliberately outranks the
+        # UI-stored token, so power users can still override per project.
+        return (
+            os.environ.get(self.github_token_env)
+            or stored_github_token()
+            or None
+        )
 
     def slack_webhook(self) -> Optional[str]:
         if self.delivery.slack_webhook_env:

@@ -284,6 +284,33 @@ a { color: var(--accent-strong); }
 
 .settings-summary { cursor: pointer; font-weight: 650; font-size: 15px; }
 .settings-summary:hover { color: var(--accent-strong); }
+
+/* ---------- GitHub access card (settings) ---------- */
+
+.gh-status { font-size: 13px; }
+.gh-token-row { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 4px; }
+.gh-token-row input {
+  flex: 1;
+  min-width: 260px;
+  font-family: var(--mono);
+  font-size: 13px;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+.gh-help { margin-top: 12px; }
+.gh-help summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--text-2); }
+.gh-help summary:hover { color: var(--accent-strong); }
+.gh-help-steps {
+  margin: 8px 0 0 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 13px;
+  color: var(--text-2);
+}
 details.settings-card > p { margin-top: 10px; }
 
 .brand-mark {

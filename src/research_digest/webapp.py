@@ -36,7 +36,13 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import llm
-from .config import Config, ConfigError, load_config
+from .config import (
+    GITHUB_TOKEN_FILE,
+    Config,
+    ConfigError,
+    load_config,
+    stored_github_token,
+)
 from .llm import digest_home
 from .memory import Memory
 from .pipeline import RunCancelled, run_pipeline
@@ -383,6 +389,57 @@ class ProjectCreateRequest(BaseModel):
 
 class ProjectRenameRequest(BaseModel):
     name: str
+
+
+class GithubTokenBody(BaseModel):
+    token: str
+
+
+def _mask_token(token: str) -> str:
+    """'github_pat…wxyz' — enough to recognize, never enough to use."""
+    if len(token) <= 12:
+        return "•••"
+    return f"{token[:7]}…{token[-4:]}"
+
+
+def _write_github_token(token: str) -> None:
+    """Owner-only (0600) single-line file under the digest home."""
+    home = digest_home()
+    home.mkdir(parents=True, exist_ok=True)
+    path = home / GITHUB_TOKEN_FILE
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(token + "\n")
+    os.chmod(path, 0o600)  # tighten a pre-existing file too
+
+
+def _verify_github_token(token: str) -> tuple[bool, str]:
+    """Check the token against GitHub before saving. Returns (ok, detail).
+    Network trouble does not block saving — verification is best-effort;
+    only an explicit 401/403 from GitHub rejects the token."""
+    try:
+        resp = requests.get(
+            "https://api.github.com/user",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+            },
+            timeout=10,
+        )
+    except requests.RequestException:
+        return True, "saved — could not reach GitHub to verify it right now"
+    if resp.status_code == 200:
+        try:
+            login = resp.json().get("login") or "unknown"
+        except ValueError:
+            login = "unknown"
+        return True, f"verified — authenticated as {login}"
+    if resp.status_code in (401, 403):
+        return False, (
+            "GitHub rejected this token — check that it was copied completely "
+            "and has not expired"
+        )
+    return True, f"saved — GitHub verification returned HTTP {resp.status_code}"
 
 
 def _set_yaml_scalar(text: str, section: str, key: str, rendered: str) -> str:
@@ -882,6 +939,47 @@ def create_app(config_path: Path, start_scheduler: bool = True) -> FastAPI:
     @app.post("/api/consent")
     def api_consent_post():
         llm.grant_consent()
+        return {"ok": True}
+
+    # -- GitHub token (account-wide; Settings → GitHub access) --------------
+
+    @app.get("/api/github-token")
+    def api_github_token(project: Optional[str] = None):
+        """Status only — the full token is never returned."""
+        config = _config(project)
+        env_token = os.environ.get(config.github_token_env) or None
+        stored = stored_github_token()
+        active = env_token or stored
+        return {
+            "set": active is not None,
+            "source": "env" if env_token else ("stored" if stored else None),
+            "env_var": config.github_token_env,
+            "stored": stored is not None,
+            "masked": _mask_token(active) if active else None,
+        }
+
+    @app.put("/api/github-token")
+    def api_github_token_put(body: GithubTokenBody):
+        token = body.token.strip()
+        if not token:
+            return JSONResponse(status_code=400, content={"error": "token is empty"})
+        if any(c.isspace() for c in token):
+            return JSONResponse(
+                status_code=400,
+                content={"error": "token contains whitespace — check the copy/paste"},
+            )
+        ok, detail = _verify_github_token(token)
+        if not ok:
+            return JSONResponse(status_code=400, content={"error": detail})
+        _write_github_token(token)
+        return {"ok": True, "detail": detail, "masked": _mask_token(token)}
+
+    @app.delete("/api/github-token")
+    def api_github_token_delete():
+        try:
+            (digest_home() / GITHUB_TOKEN_FILE).unlink(missing_ok=True)
+        except OSError as exc:
+            return JSONResponse(status_code=500, content={"error": str(exc)})
         return {"ok": True}
 
     def _consent_blocked(config: Config) -> Optional[JSONResponse]:

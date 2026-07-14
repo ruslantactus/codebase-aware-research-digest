@@ -141,8 +141,12 @@ each digest `.md`; older markdown-only digests still render read-only.
   branch and subtree (issues and PRs stay repo-wide; branch names containing
   `/` aren't supported in URLs). Removing a repo invalidates the cached
   profile immediately.
-- **Private repos** use a token from the env var named by `github_token_env`
-  (a fine-grained PAT with read-only *Contents* + *Issues* is enough). The
+- **Private repos** need a GitHub token (a fine-grained PAT with read-only
+  *Contents* + *Issues* is enough). Easiest: paste it into the web UI under
+  **Settings → GitHub access** — it's verified against GitHub, then stored in
+  `~/.research-digest/github_token` with owner-only permissions. Alternatively
+  export it in the env var named by `github_token_env` (default
+  `GITHUB_TOKEN`), which takes precedence over the stored one. Either way the
   token never leaves your machine except in requests to `api.github.com`.
 - **Transparent.** Every digest item lists the profile evidence that drove
   it, and profiles record exactly which repos (and scopes) they were built
