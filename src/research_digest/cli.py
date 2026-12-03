@@ -17,6 +17,7 @@ from .memory import Memory
 from .models import ProjectProfile
 from .pipeline import run_pipeline
 from .profiler import get_profile, is_fresh, load_cached_profile
+from . import github_accounts
 from .repo_reader import read_repos
 from .templates import CONFIG_TEMPLATE
 
@@ -71,7 +72,8 @@ def cmd_profile(args) -> int:
             backend,
             config,
             lambda: read_repos(
-                config.repos, config.github_token(), pull=config.profile.pull_repos
+                config.repos, config.github_token(), pull=config.profile.pull_repos,
+                token_for=github_accounts.token_for_repo,
             ),
             force_refresh=args.refresh,
         )

@@ -48,6 +48,7 @@ from .memory import Memory
 from .pipeline import RunCancelled, run_pipeline
 from .profiler import get_profile, is_fresh, load_cached_profile
 from .report import html_to_pdf, render_report_html
+from . import github_accounts
 from .repo_reader import read_repos
 from .templates import CONFIG_TEMPLATE
 
@@ -395,6 +396,10 @@ class GithubTokenBody(BaseModel):
     token: str
 
 
+class ReposBody(BaseModel):
+    repos: list[str] = Field(max_length=200)
+
+
 def _mask_token(token: str) -> str:
     """'github_pat…wxyz' — enough to recognize, never enough to use."""
     if len(token) <= 12:
@@ -473,6 +478,30 @@ def _set_yaml_scalar(text: str, section: str, key: str, rendered: str) -> str:
     if not done:  # section absent — the value was a pure default until now
         out = [f"{section}:", f"  {key}: {rendered}", ""] + lines
     return "\n".join(out) + ("\n" if text.endswith("\n") or not text else "")
+
+
+def _set_yaml_repos(text: str, repos: list[str]) -> str:
+    """Rewrite the top-level `repos:` list textually (comments elsewhere in
+    the file survive). The caller re-validates through load_config."""
+    block = ["repos:"] + [f"  - {json.dumps(r, ensure_ascii=False)}" for r in repos]
+    if not repos:
+        block = ["repos: []"]
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if not re.match(r"^repos\s*:", line):
+            continue
+        j = i + 1
+        # The old list: indented lines, "- item" lines at column 0, and blank
+        # lines between them. A comment ends it (it documents what follows).
+        while j < len(lines) and (
+            lines[j][:1] in (" ", "\t") or re.match(r"^-(\s|$)", lines[j])
+        ):
+            j += 1
+        lines[i:j] = block + ([""] if j < len(lines) and lines[j].strip() else [])
+        break
+    else:
+        lines = lines + ([""] if lines and lines[-1].strip() else []) + block
+    return "\n".join(lines) + "\n"
 
 
 # Settings the UI's Tuning panel may write, with server-side validation.
@@ -982,6 +1011,36 @@ def create_app(config_path: Path, start_scheduler: bool = True) -> FastAPI:
             return JSONResponse(status_code=500, content={"error": str(exc)})
         return {"ok": True}
 
+    # -- GitHub CLI accounts + the project's repo list ----------------------
+
+    @app.get("/api/github/repos")
+    def api_github_repos(refresh: bool = False):
+        """Repos the `gh` logins on this machine can see — feeds the picker.
+        Tokens stay server-side; only names and descriptions are returned."""
+        return github_accounts.list_repos(refresh=refresh)
+
+    @app.put("/api/repos")
+    def api_repos_put(body: ReposBody, project: Optional[str] = None):
+        repos: list[str] = []
+        for raw in body.repos:
+            item = raw.strip()
+            if not item or item in repos:
+                continue
+            if "\n" in item or "\r" in item or len(item) > 500:
+                return JSONResponse(
+                    status_code=400, content={"error": f"not a valid repo entry: {item[:60]}"}
+                )
+            repos.append(item)
+        target = _resolve_config_path(project)
+        text = _set_yaml_repos(target.read_text(encoding="utf-8"), repos)
+        error = _validated_atomic_save(
+            target, text,
+            check=lambda cfg: None if list(cfg.repos) == repos else "could not rewrite the repos list",
+        )
+        if error is not None:
+            return JSONResponse(status_code=400, content={"error": error})
+        return {"ok": True, "repos": repos}
+
     def _consent_blocked(config: Config) -> Optional[JSONResponse]:
         """403 when the job would run on the Claude Code login without consent."""
         if not llm.has_consent() and llm.would_use_claude_code(config):
@@ -1069,7 +1128,8 @@ def create_app(config_path: Path, start_scheduler: bool = True) -> FastAPI:
                 backend,
                 config,
                 lambda: read_repos(
-                    config.repos, config.github_token(), pull=config.profile.pull_repos
+                    config.repos, config.github_token(), pull=config.profile.pull_repos,
+                    token_for=github_accounts.token_for_repo,
                 ),
                 force_refresh=True,
             )

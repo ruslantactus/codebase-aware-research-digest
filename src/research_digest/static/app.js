@@ -81,7 +81,7 @@ function projectParam() {
 }
 
 /** API paths that are global to the tool — never sent with ?project=. */
-const UNSCOPED_API = ['/api/projects', '/api/consent', '/api/usage'];
+const UNSCOPED_API = ['/api/projects', '/api/consent', '/api/usage', '/api/github/'];
 
 /** Every /api call is scoped to the active project (except global endpoints). */
 function scopedPath(path) {
@@ -581,8 +581,7 @@ function renderTopbarRepos(repos) {
   const list = Array.isArray(repos) ? repos.filter(present) : [];
   host.replaceChildren();
   if (list.length === 0) {
-    strip.hidden = true;
-    return;
+    host.append(el('span', { class: 'rp-selected-empty' }, 'none yet'));
   }
   for (const source of list) {
     host.append(el('span', { class: 'repo-chip', title: String(source) }, repoLabel(source)));
@@ -750,7 +749,7 @@ function refreshAllViews() {
 
 let modalReturnFocus = null;
 
-const MODAL_FIELD_IDS = ['np-name', 'np-repos', 'np-cats-other', 'np-cancel', 'np-create'];
+const MODAL_FIELD_IDS = ['np-name', 'np-repos', 'np-pick-repos', 'np-cats-other', 'np-cancel', 'np-create'];
 
 /* Common arXiv categories in plain language; the free-text field below the
    grid covers everything else (https://arxiv.org/category_taxonomy). */
@@ -881,6 +880,280 @@ async function submitNewProject() {
       startRun('run');
     },
   });
+}
+
+/* ======================================================================
+ * Repo picker — tick repos from the GitHub CLI accounts on this machine
+ * ==================================================================== */
+
+const picker = {
+  open: false,
+  sel: [],          // ordered repo entries (URLs and local paths), as saved
+  data: null,       // GET /api/github/repos
+  filter: 'all',    // 'all' or one login
+  onDone: null,     // async (entries) => void; throw to keep the dialog open
+  returnFocus: null,
+};
+
+/** 'https://github.com/O/R/tree/x' -> 'o/r'; local paths -> null. */
+function ghKey(source) {
+  const m = String(source).match(/github\.com[/:]([^/]+)\/([^/#?]+)/);
+  return m ? (m[1] + '/' + m[2].replace(/\.git$/, '')).toLowerCase() : null;
+}
+
+function openRepoPicker(options) {
+  const backdrop = $('#repo-picker-backdrop');
+  if (!backdrop) return; // stale cached index.html
+  picker.sel = (options.initial || []).map(String).filter(Boolean);
+  picker.onDone = options.onDone;
+  picker.filter = 'all';
+  picker.returnFocus = document.activeElement || null;
+  $('#repo-picker-title').textContent = options.title || 'Repos in this project';
+  const save = $('#rp-save');
+  save.textContent = save.dataset.label = options.saveLabel || 'Save';
+  save.disabled = false;
+  $('#rp-search').value = '';
+  $('#rp-manual').value = '';
+  showPickerError('');
+  backdrop.hidden = false;
+  picker.open = true;
+  renderPickerSelected();
+  loadPickerRepos(false);
+  $('#rp-search').focus();
+}
+
+function closeRepoPicker() {
+  const backdrop = $('#repo-picker-backdrop');
+  if (backdrop) backdrop.hidden = true;
+  picker.open = false;
+  picker.onDone = null;
+  if (picker.returnFocus && typeof picker.returnFocus.focus === 'function') picker.returnFocus.focus();
+  picker.returnFocus = null;
+}
+
+function showPickerError(message) {
+  const errEl = $('#rp-error');
+  errEl.textContent = message || '';
+  errEl.hidden = !message;
+}
+
+async function loadPickerRepos(refresh) {
+  const list = $('#rp-list');
+  list.replaceChildren(loadingBlock('Loading your GitHub repos…'));
+  $('#rp-accounts').textContent = '';
+  $('#rp-filters').replaceChildren();
+  try {
+    picker.data = await api('/api/github/repos' + (refresh ? '?refresh=true' : ''));
+  } catch (err) {
+    picker.data = null;
+    list.replaceChildren(el('p', { class: 'rp-list-note' }, 'Could not load GitHub repos: ' + err.message));
+    return;
+  }
+  if (!picker.open) return;
+  renderPickerAccounts();
+  renderPickerList();
+}
+
+function renderPickerAccounts() {
+  const data = picker.data || {};
+  const accounts = Array.isArray(data.accounts) ? data.accounts : [];
+  const line = $('#rp-accounts');
+  const reload = el('button', { type: 'button', class: 'btn-link', onclick: () => loadPickerRepos(true) }, 'Reload');
+  if (!data.available) {
+    line.textContent = 'The GitHub CLI (gh) was not found on this machine. You can still add folders and URLs below.';
+  } else if (accounts.length === 0) {
+    line.replaceChildren('The GitHub CLI is not signed in. Run “gh auth login” in a terminal, then ', reload, '.');
+  } else {
+    line.replaceChildren('Signed in through the GitHub CLI as ' + accounts.join(' and ') + '. ', reload);
+  }
+  const filters = $('#rp-filters');
+  filters.replaceChildren();
+  if (accounts.length > 1) {
+    for (const name of ['all'].concat(accounts)) {
+      filters.append(el('button', {
+        type: 'button',
+        class: 'rp-filter',
+        'aria-pressed': String(picker.filter === name),
+        onclick: () => { picker.filter = name; renderPickerAccounts(); renderPickerList(); },
+      }, name === 'all' ? 'All' : name));
+    }
+  }
+}
+
+function pickerHas(key) {
+  return picker.sel.some((entry) => ghKey(entry) === key);
+}
+
+function renderPickerList() {
+  const list = $('#rp-list');
+  const data = picker.data;
+  if (!data) return;
+  const query = $('#rp-search').value.trim().toLowerCase();
+  const repos = (Array.isArray(data.repos) ? data.repos : []).filter((repo) => {
+    if (picker.filter !== 'all' && !(repo.accounts || []).includes(picker.filter)) return false;
+    if (!query) return true;
+    return (repo.full_name + ' ' + (repo.description || '')).toLowerCase().includes(query);
+  });
+  list.replaceChildren();
+  for (const message of (data.errors || [])) {
+    list.append(el('p', { class: 'rp-list-note' }, 'Could not list repos for ' + message));
+  }
+  if (repos.length === 0) {
+    if (data.available && (data.accounts || []).length) {
+      list.append(el('p', { class: 'rp-list-note' }, query ? 'No repos match “' + query + '”.' : 'No repos found.'));
+    } else if (!(data.errors || []).length) {
+      list.append(el('p', { class: 'rp-list-note' }, 'No GitHub repos to show.'));
+    }
+    return;
+  }
+  for (const repo of repos) {
+    const key = String(repo.full_name).toLowerCase();
+    const box = el('input', { type: 'checkbox', 'aria-label': repo.full_name });
+    box.checked = pickerHas(key);
+    box.addEventListener('change', () => {
+      if (box.checked) {
+        if (!pickerHas(key)) picker.sel.push(String(repo.url));
+      } else {
+        picker.sel = picker.sel.filter((entry) => ghKey(entry) !== key);
+      }
+      renderPickerSelected();
+    });
+    let pushed = '';
+    const when = repo.pushed_at ? new Date(repo.pushed_at) : null;
+    if (when && !Number.isNaN(when.getTime())) {
+      pushed = when.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+    }
+    list.append(el('label', { class: 'rp-row' },
+      box,
+      el('span', { class: 'rp-row-main' },
+        el('span', { class: 'rp-row-name' }, repo.full_name),
+        repo.description ? el('span', { class: 'rp-row-desc', title: repo.description }, repo.description) : null),
+      el('span', { class: 'rp-row-meta' },
+        repo.private ? el('span', { class: 'rp-badge' }, 'private') : null,
+        repo.archived ? el('span', { class: 'rp-badge' }, 'archived') : null,
+        pushed)));
+  }
+}
+
+function renderPickerSelected() {
+  const host = $('#rp-selected');
+  host.replaceChildren();
+  if (picker.sel.length === 0) {
+    host.append(el('span', { class: 'rp-selected-empty' }, 'No repos yet. Tick the ones this project should read.'));
+    return;
+  }
+  for (const entry of picker.sel) {
+    host.append(el('span', { class: 'rp-chip', title: entry },
+      el('span', { class: 'rp-chip-label' }, repoLabel(entry)),
+      el('button', {
+        type: 'button',
+        class: 'rp-chip-x',
+        'aria-label': 'Remove ' + repoLabel(entry),
+        onclick: () => {
+          picker.sel = picker.sel.filter((other) => other !== entry);
+          renderPickerSelected();
+          renderPickerList();
+        },
+      }, '×')));
+  }
+}
+
+function addPickerManual() {
+  const input = $('#rp-manual');
+  const value = input.value.trim();
+  if (!value) return;
+  const key = ghKey(value);
+  if (!picker.sel.includes(value) && !(key && value.indexOf('/tree/') < 0 && pickerHas(key))) {
+    picker.sel.push(value);
+  }
+  input.value = '';
+  renderPickerSelected();
+  renderPickerList();
+}
+
+async function savePicker() {
+  const save = $('#rp-save');
+  const done = picker.onDone;
+  showPickerError('');
+  save.disabled = true;
+  save.textContent = 'Saving…';
+  try {
+    if (done) await done(picker.sel.slice());
+  } catch (err) {
+    showPickerError(err.message);
+    save.disabled = false;
+    save.textContent = save.dataset.label || 'Save';
+    return;
+  }
+  closeRepoPicker();
+}
+
+/** Keep Tab cycling inside the picker while it is open. */
+function trapPickerFocus(event) {
+  if (event.key !== 'Tab' || !picker.open) return;
+  const fields = Array.from($('#repo-picker-backdrop').querySelectorAll('button, input'))
+    .filter((node) => !node.disabled && node.offsetParent !== null);
+  if (fields.length === 0) return;
+  const first = fields[0];
+  const last = fields[fields.length - 1];
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
+/** The strip's button: edit the active project's repo list. */
+function editProjectRepos() {
+  openRepoPicker({
+    title: 'Repos in ' + (activeName() || 'this project'),
+    initial: (state.status && state.status.repos) || [],
+    onDone: async (repos) => {
+      await api('/api/repos', { method: 'PUT', json: { repos } });
+      toast('Repos saved. The profile rebuilds on the next run.', 'success', 7000);
+      await loadStatus();
+      state.loaded.settings = false;
+      state.loaded.profile = false;
+      if (state.view === 'settings') loadSettings();
+      if (state.view === 'profile') loadProfile();
+    },
+  });
+}
+
+/** New-project dialog: fill its repos box from the picker. */
+function pickNewProjectRepos() {
+  const box = $('#np-repos');
+  openRepoPicker({
+    title: 'Repos for the new project',
+    saveLabel: 'Use these',
+    initial: box.value.split('\n').map((line) => line.trim()).filter(Boolean),
+    onDone: async (repos) => { box.value = repos.join('\n'); },
+  });
+}
+
+/** Settings: say whether the GitHub CLI login is in use. */
+async function loadGithubCli() {
+  const statusEl = $('#gh-cli-status');
+  if (!statusEl) return; // stale cached index.html
+  let data;
+  try {
+    data = await api('/api/github/repos');
+  } catch (err) {
+    statusEl.textContent = 'Could not check the GitHub CLI: ' + err.message;
+    return;
+  }
+  const accounts = (data && data.accounts) || [];
+  statusEl.classList.toggle('gh-status-ok', accounts.length > 0);
+  if (!data || !data.available) {
+    statusEl.textContent = 'GitHub CLI (gh) not found — private repos need a token below.';
+  } else if (accounts.length === 0) {
+    statusEl.textContent = 'GitHub CLI found but not signed in — run “gh auth login”, or save a token below.';
+  } else {
+    statusEl.textContent = '✓ Connected through the GitHub CLI as ' + accounts.join(' and ') +
+      ' (' + (data.repos || []).length + ' repos). Pick repos with “Add or remove repos” under the header.';
+  }
 }
 
 /* ======================================================================
@@ -1766,6 +2039,7 @@ function toastHint() {
 async function loadSettings() {
   state.loaded.settings = true;
   loadTuning();
+  loadGithubCli();
   loadGithubToken();
   const textarea = $('#config-yaml');
   try {
@@ -2202,6 +2476,7 @@ function onDocumentKeydown(event) {
   if (event.key === 'Escape') {
     if (jargonPop) closeJargonPopover(true); // focus returns to the term
     else if (state.consentOpen) denyConsent();
+    else if (picker.open) closeRepoPicker();
     else if (state.modalOpen) closeNewProjectModal();
     else if (state.menuOpen) closeProjectMenu();
   }
@@ -2265,6 +2540,22 @@ function init() {
     submitNewProject();
   });
   $('#np-cancel').addEventListener('click', closeNewProjectModal);
+
+  /* repo picker (guarded: a stale cached index.html may lack it) */
+  const pickerBackdrop = $('#repo-picker-backdrop');
+  if (pickerBackdrop) {
+    pickerBackdrop.addEventListener('click', (e) => { if (e.target === pickerBackdrop) closeRepoPicker(); });
+    pickerBackdrop.addEventListener('keydown', trapPickerFocus);
+    $('#rp-search').addEventListener('input', renderPickerList);
+    $('#rp-search').addEventListener('keydown', (e) => { if (e.key === 'Enter') e.preventDefault(); });
+    $('#rp-manual-form').addEventListener('submit', (e) => { e.preventDefault(); addPickerManual(); });
+    $('#rp-cancel').addEventListener('click', closeRepoPicker);
+    $('#rp-save').addEventListener('click', savePicker);
+    const editBtn = $('#repo-edit-btn');
+    if (editBtn) editBtn.addEventListener('click', editProjectRepos);
+    const npPick = $('#np-pick-repos');
+    if (npPick) npPick.addEventListener('click', pickNewProjectRepos);
+  }
 
   /* consent dialog */
   const consentBackdrop = $('#consent-backdrop');

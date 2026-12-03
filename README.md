@@ -141,7 +141,12 @@ each digest `.md`; older markdown-only digests still render read-only.
   branch and subtree (issues and PRs stay repo-wide; branch names containing
   `/` aren't supported in URLs). Removing a repo invalidates the cached
   profile immediately.
-- **Private repos** need a GitHub token (a fine-grained PAT with read-only
+- **GitHub CLI login.** If `gh` is signed in on this machine, the web UI's
+  **Add or remove repos** button (under the header) lists every repo those
+  accounts can see — tick the ones the project should read. With several
+  `gh` accounts, each repo is read with the account that has access. Tokens
+  are fetched from `gh` when needed and never written to disk.
+- **Private repos** without `gh` need a GitHub token (a fine-grained PAT with read-only
   *Contents*, *Issues*, and *Pull requests* is enough). Easiest: paste it into the web UI under
   **Settings → GitHub access** — it's verified against GitHub, then stored in
   `~/.research-digest/github_token` with owner-only permissions. Alternatively

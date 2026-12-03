@@ -250,7 +250,7 @@ def test_profile_rebuilds_stale_cache(tmp_path, monkeypatch, capsys, fake_backen
     monkeypatch.setattr(cli.llm, "get_backend", lambda config: fake_backend_factory([DRAFT]))
     monkeypatch.setattr(
         cli, "read_repos",
-        lambda repos, token, pull=False: [RepoSignals(name="o/r", source="s")],
+        lambda repos, token, pull=False, token_for=None: [RepoSignals(name="o/r", source="s")],
     )
     assert cli.main(["profile"]) == 0
     assert "fresh rebuild" in capsys.readouterr().out

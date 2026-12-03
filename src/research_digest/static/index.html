@@ -50,6 +50,7 @@
     <div class="repo-strip-inner" aria-label="Repositories in this project">
       <span class="repo-strip-label">Repos</span>
       <div id="topbar-repos" class="repo-strip-list"></div>
+      <button type="button" id="repo-edit-btn" class="repo-edit-btn">Add or remove repos</button>
     </div>
   </div>
 
@@ -118,7 +119,8 @@
 
       <div class="card github-card">
         <h2>GitHub access</h2>
-        <p class="muted">A personal access token lets the profiler read <strong>private repos</strong> and lifts the anonymous rate limit for public ones. It is stored only on this machine (<code>~/.research-digest/github_token</code>, owner-only file permissions) and sent only to <code>api.github.com</code>.</p>
+        <p id="gh-cli-status" class="muted gh-status">Checking the GitHub CLI…</p>
+        <p class="muted">Optional when the GitHub CLI is signed in. A personal access token lets the profiler read <strong>private repos</strong> and lifts the anonymous rate limit for public ones. It is stored only on this machine (<code>~/.research-digest/github_token</code>, owner-only file permissions) and sent only to <code>api.github.com</code>.</p>
         <p id="gh-token-status" class="muted gh-status">Checking…</p>
         <div class="gh-token-row">
           <input id="gh-token-input" type="password" placeholder="github_pat_… or ghp_…" autocomplete="off" spellcheck="false" aria-label="GitHub personal access token">
@@ -176,6 +178,7 @@
 
         <label class="field-label" for="np-repos">Repos <span class="field-hint">one per line — the project profile is built from these</span></label>
         <textarea id="np-repos" rows="3" spellcheck="false" placeholder="~/code/my-repo&#10;github.com/me/other-repo"></textarea>
+        <button type="button" id="np-pick-repos" class="btn btn-ghost btn-small np-pick-repos">Pick from GitHub…</button>
 
         <label class="field-label">Research areas to scan <span class="field-hint">pick any that apply</span></label>
         <div id="np-cats-grid" class="cats-grid"></div>
@@ -190,6 +193,35 @@
           <button type="submit" id="np-create" class="btn btn-primary">Create project</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- ============ Repo picker ============ -->
+  <div id="repo-picker-backdrop" class="modal-backdrop repo-picker-backdrop" hidden>
+    <div class="modal repo-picker" role="dialog" aria-modal="true" aria-labelledby="repo-picker-title">
+      <h2 id="repo-picker-title">Repos in this project</h2>
+      <p id="rp-accounts" class="muted rp-accounts"></p>
+
+      <div id="rp-selected" class="rp-selected" aria-label="Repos in this project"></div>
+
+      <div class="rp-toolbar">
+        <input id="rp-search" type="text" placeholder="Search your GitHub repos" autocomplete="off" spellcheck="false" aria-label="Search repos">
+        <div id="rp-filters" class="rp-filters" role="group" aria-label="Account"></div>
+      </div>
+
+      <div id="rp-list" class="rp-list" aria-live="polite"></div>
+
+      <form id="rp-manual-form" class="rp-manual">
+        <input id="rp-manual" type="text" placeholder="Or add a local folder or a GitHub URL" autocomplete="off" spellcheck="false" aria-label="Add a local folder or GitHub URL">
+        <button type="submit" class="btn btn-ghost btn-small">Add</button>
+      </form>
+
+      <p id="rp-error" class="inline-error" role="alert" hidden></p>
+
+      <div class="modal-actions">
+        <button type="button" id="rp-cancel" class="btn btn-ghost">Cancel</button>
+        <button type="button" id="rp-save" class="btn btn-primary">Save</button>
+      </div>
     </div>
   </div>
 

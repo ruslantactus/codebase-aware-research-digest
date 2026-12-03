@@ -16,6 +16,7 @@ from .hf_papers import fetch_daily_papers
 from .memory import Memory
 from .models import Digest, Paper
 from .profiler import get_profile, is_fresh, load_cached_profile
+from . import github_accounts
 from .repo_reader import read_repos
 from .triage import triage_papers
 
@@ -158,7 +159,8 @@ def run_pipeline(
         backend,
         config,
         lambda: read_repos(
-            config.repos, config.github_token(), pull=config.profile.pull_repos
+            config.repos, config.github_token(), pull=config.profile.pull_repos,
+            token_for=github_accounts.token_for_repo,
         ),
         force_refresh=refresh_profile,
     )

@@ -1421,3 +1421,19 @@ def test_run_log_reports_usage_delta_for_the_job(client, rd_home, monkeypatch):
     assert log["usage"] == {
         "calls": 2, "input_tokens": 40, "output_tokens": 6, "cost_usd": 0.75,
     }
+
+
+def test_repos_put_rewrites_only_the_repos_list(client, config_path):
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8")
+        + "# keep me\nrepos:\n  - /old/one\n\narxiv:\n  lookback_days: 3\n",
+        encoding="utf-8",
+    )
+    wanted = ["https://github.com/o/r", "/Users/me/My Repos/x"]
+    resp = client.put("/api/repos", json={"repos": wanted + ["  ", wanted[0]]})
+    assert resp.status_code == 200 and resp.json()["repos"] == wanted
+    cfg = load_config(config_path)
+    assert cfg.repos == wanted and cfg.arxiv.lookback_days == 3
+    assert "# keep me" in config_path.read_text(encoding="utf-8")
+    assert client.put("/api/repos", json={"repos": []}).status_code == 200
+    assert load_config(config_path).repos == []

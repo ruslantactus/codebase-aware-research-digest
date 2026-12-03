@@ -490,8 +490,14 @@ def read_repo(
     github_token: Optional[str] = None,
     session=None,
     pull: bool = False,
+    token_for=None,
 ) -> RepoSignals:
+    """`token_for(owner, repo, github_token)` may pick a better token per repo
+    (e.g. the GitHub CLI account that can actually see it)."""
     if source.startswith(("http://", "https://", "git@")):
+        if token_for is not None and session is None:
+            owner, repo, _, _ = parse_github_url(source)
+            github_token = token_for(owner, repo, github_token)
         return _read_github(source, github_token, session=session)
     return _read_local(source, pull=pull)
 
@@ -500,11 +506,12 @@ def read_repos(
     sources: list[str],
     github_token: Optional[str] = None,
     pull: bool = False,
+    token_for=None,
 ) -> list[RepoSignals]:
     out: list[RepoSignals] = []
     for source in sources:
         try:
-            out.append(read_repo(source, github_token, pull=pull))
+            out.append(read_repo(source, github_token, pull=pull, token_for=token_for))
         except Exception as exc:
             log.warning("Skipping repo %s: %s", source, exc)
     return out
