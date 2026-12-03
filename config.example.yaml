@@ -41,8 +41,8 @@ filter:
   max_items: 5          # max recommendations per digest
 
 models:
-  triage: claude-haiku-4-5     # cheap pre-rank over all new papers
-  analysis: claude-opus-4-8    # profile building + deep assessment
+  triage: claude-haiku-5-5     # cheap pre-rank over all new papers
+  analysis: claude-opus-5-5    # profile building + deep assessment
   # How to reach Claude. "auto" (default) uses ANTHROPIC_API_KEY when set,
   # otherwise your Claude Code login (Pro/Max subscription — no API key
   # needed, usage counts against your plan). Force with "api"/"claude-code".

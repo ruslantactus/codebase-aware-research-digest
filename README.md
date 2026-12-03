@@ -184,8 +184,8 @@ broken webhook can never eat your digest):
 
 ## Cost notes
 
-Triage uses `claude-haiku-4-5` in batches of 20 abstracts, so scanning a few
-hundred papers is cheap. Deep review (`claude-opus-4-8`) runs only on triage
+Triage uses `claude-haiku-5-5` in batches of 20 abstracts, so scanning a few
+hundred papers is cheap. Deep review (`claude-opus-5-5`) runs only on triage
 survivors, and the profile rebuild runs at most once per `max_age_hours`. On
 the `claude-code` backend this all draws from your subscription allowance; on
 the `api` backend a typical day is a handful of Opus calls.

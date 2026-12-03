@@ -27,7 +27,7 @@ def test_init_template_is_valid_config(tmp_path, monkeypatch):
     from research_digest.config import load_config
 
     cfg = load_config(tmp_path / "config.yaml")
-    assert cfg.models.analysis == "claude-opus-4-8"
+    assert cfg.models.analysis == "claude-opus-5-5"
     assert cfg.arxiv.categories  # non-empty
     assert cfg.arxiv.lookback_days == 4
     assert cfg.arxiv.max_results == 500

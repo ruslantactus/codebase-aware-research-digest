@@ -13,8 +13,8 @@ def test_defaults_from_minimal_yaml(tmp_path):
     # memory dedup makes a wide window cheap
     assert cfg.arxiv.lookback_days == 4
     assert cfg.arxiv.max_results == 500
-    assert cfg.models.analysis == "claude-opus-4-8"
-    assert cfg.models.triage == "claude-haiku-4-5"
+    assert cfg.models.analysis == "claude-opus-5-5"
+    assert cfg.models.triage == "claude-haiku-5-5"
     assert cfg.models.backend == "auto"
     assert cfg.filter.max_items == 5
 

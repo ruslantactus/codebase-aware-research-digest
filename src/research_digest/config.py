@@ -48,8 +48,8 @@ class ModelsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     backend: Literal["auto", "api", "claude-code"] = "auto"
-    triage: str = "claude-haiku-4-5"
-    analysis: str = "claude-opus-4-8"
+    triage: str = "claude-haiku-5-5"
+    analysis: str = "claude-opus-5-5"
 
 
 class ProfileConfig(BaseModel):

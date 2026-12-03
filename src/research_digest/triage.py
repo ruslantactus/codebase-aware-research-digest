@@ -96,7 +96,8 @@ def triage_papers(
                 system=TRIAGE_SYSTEM,
                 user=user,
                 output_type=TriageBatch,
-                max_tokens=4000,
+                # Room for thinking (on by default on current Haiku) plus 20 verdicts.
+                max_tokens=8000,
             )
         except Exception as exc:
             failed_chunks += 1
